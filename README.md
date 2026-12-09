@@ -5,7 +5,7 @@ Selection effects for RealityKit entities, shaped like RealityKit's `HoverEffect
 ## Install
 
 ```swift
-.package(url: "https://github.com/elkraneo/SelectionEffects.git", from: "0.3.0")
+.package(url: "https://github.com/elkraneo/SelectionEffects.git", from: "0.4.0")
 ```
 
 | | `RealityView` (SwiftUI) | `ARView` (UIKit / AppKit) |
@@ -50,7 +50,7 @@ SelectionEffectComponent(.outline(.init(color: .systemYellow, width: 3, occluded
 SelectionEffectComponent(.highlight(.init(color: .systemOrange, strength: 1.5)))
 ```
 
-A `nil` color uses the system accent color. Each entity can have its own effect, with a width of at most 32 pixels.
+A `nil` color uses the system accent color. Each entity can have its own effect, with a width of at most 64 pixels.
 
 ### Shader inputs
 
@@ -108,33 +108,38 @@ Render callbacks you've already set are kept and run before the effects.
 
 The outline and highlight passes don't depend on RealityKit. `SelectionCompositor` takes a selection mask your renderer draws and composites the effects over your frame, so a rasterizer or a ray marcher gets the same constant-width outlines:
 
-- `mask`: an `r8Uint` texture the size of the frame, holding each selected pixel's 1-based index into `styles` (0 elsewhere).
-- `maskDepth` (optional): the nearest selected surface's depth at each masked pixel.
-- `sceneDepth` (optional): the depth of the whole frame; it can be a different size from the mask.
+- `mask`: an `r8Uint` (up to 255 styles) or `r16Uint` (up to 4095 styles) texture at full resolution or lower resolution (such as half-res `0.5×`), holding each selected texel's 1-based index into `styles` (0 elsewhere).
+- `maskDepth` (optional): the nearest selected surface's depth at each masked texel (matching `mask`'s size).
+- `sceneDepth` (optional): the depth of the whole frame; it can have a different size from the mask.
 
 Depths can be depth textures (`depth32Float`) or float color textures (`r32Float`, `r16Float`), such as a ray marcher's hit distances; `DepthComparison` says how they compare (`.standard`, `.reversed`, `.distance()`). With both depths, hidden parts are drawn at the style's `occludedOpacity`; without them, everything is drawn as visible.
 
 ```swift
 let compositor = try SelectionCompositor(device: device)
+let scratch = SelectionScratch(device: device)
 let accent = SelectionCompositor.srgbComponents(of: NSColor.controlAccentColor.cgColor) ?? [0, 0.48, 1, 1]
 
-// Mask index 1: the selection; index 2: the object under the pointer.
+// Compute path, or pass `renderPassDescriptor:` directly into a CAMetalDrawable,
+// or `prepareOverlay(...)` + `encodeOverlay(...)` inside an active render pass.
 try compositor.encode(
     commandBuffer: commandBuffer,
     source: frame,              // your rendered frame
     target: drawable.texture,   // same size, shader-writable, not `frame`
-    mask: selectionMask,
+    mask: selectionMask,        // full-res or half-res
     maskDepth: selectionDistance,
     sceneDepth: sceneDistance,
     styles: [
-        .outline(color: accent, width: 2, occludedOpacity: 0.3),
+        .outline(color: accent, points: 2.5, displayScale: 2.0, occludedOpacity: 0.3),
         .highlight(color: accent, strength: 0.15),
     ],
-    depth: .distance()
+    depth: .distance(),
+    scratch: scratch
 )
 ```
 
-Colors are sRGB-encoded RGBA; widths are in pixels, at most 32. `encode` validates its inputs and throws before encoding anything when one is unusable; copy `source` to `target` yourself if the frame must still be shown. The compositor is safe to use from any thread and can serve several views. It's available on every supported platform, visionOS included.
+On iOS 26+ and macOS 26+, `SelectionCompositor` also encodes natively onto `MTL4CommandBuffer` / `MTL4RenderCommandEncoder` via `Metal4ResourceContext` (or standalone `MTL4CommandBuffer` overloads), and supports zero-copy render passes (`renderPassDescriptor:`), in-pass alpha-blended overlays (`prepareOverlay` + `encodeOverlay`, or single-pass `encodeDirectOverlay`), combined `.outlineAndHighlight` styles, and optional sub-pixel anti-aliasing (`antialiased: true`).
+
+Colors are sRGB-encoded RGBA; widths are in target frame pixels (fractional widths supported), up to 64 pixels. `encode` validates its inputs and throws before encoding anything when one is unusable; copy `source` to `target` yourself if the frame must still be shown. The compositor is safe to use from any thread and can serve several views. It's available on every supported platform, visionOS included (Metal 4 APIs require iOS 26 / macOS 26).
 
 ## Notes
 
@@ -153,8 +158,8 @@ Colors are sRGB-encoded RGBA; widths are in pixels, at most 32. `encode` validat
 - Instanced meshes (`MeshInstancesComponent`) are outlined once, at the entity's transform, not at each instance.
 - Skinned and blend-shape meshes are outlined in their rest pose: the outline doesn't follow skeletal or vertex deformation.
 - All selections share one silhouette mask. Where a selected entity is in front of another selected one, the rear entity's ring isn't drawn inside the front one's silhouette, even with `occludedOpacity: 1`.
-- At most 127 distinct styles can be drawn at once; extra styles reuse the 127th (a warning is logged).
-- Outline cost grows with the square of the width: each frame scans a (2w+1)² neighborhood per pixel. Widths are capped at 32 pixels.
+- At most 255 distinct styles can be drawn at once with an `r8Uint` mask (4095 with `r16Uint`); extra styles reuse the last slot (a warning is logged in the RealityKit path).
+- Dilation uses tile-skipped threadgroup-cached `O(R)` separable passes (or single-pass `24×24` threadgroup SRAM for small widths) at the mask's resolution; widths are capped at 64 target pixels.
 - Every frame, the system walks each selected entity's hierarchy (to pick up mesh, material and hierarchy changes). Very large or deeply nested selections cost main-thread time in proportion.
 - `.shader` effects are driven in every scene once the system is registered, like hover effects; `removeSelectionEffects()` stops only the post-process. Remove the component to stop a shader effect.
 

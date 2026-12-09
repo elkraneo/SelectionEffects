@@ -293,11 +293,18 @@ struct SelectionCompositorTests {
 				maskDepth: nil, sceneDepth: nil, styles: [], depth: .standard
 			)
 		}
-		let smallMask = try bench.texture(.r8Uint, size: 16)
-		#expect(throws: SelectionCompositor.CompositorError.sizeMismatch(texture: "mask")) {
+		let smallTarget = try bench.texture(.rgba32Float, size: 16)
+		#expect(throws: SelectionCompositor.CompositorError.sizeMismatch(texture: "target")) {
 			try bench.compositor.encode(
-				commandBuffer: cb, source: bench.source, target: bench.target, mask: smallMask,
+				commandBuffer: cb, source: bench.source, target: smallTarget, mask: bench.mask,
 				maskDepth: nil, sceneDepth: nil, styles: [], depth: .standard
+			)
+		}
+		let smallMaskDepth = try bench.texture(.r32Float, size: 16)
+		#expect(throws: SelectionCompositor.CompositorError.sizeMismatch(texture: "maskDepth")) {
+			try bench.compositor.encode(
+				commandBuffer: cb, source: bench.source, target: bench.target, mask: bench.mask,
+				maskDepth: smallMaskDepth, sceneDepth: nil, styles: [], depth: .standard
 			)
 		}
 		let colorDepth = try bench.texture(.rgba8Unorm)

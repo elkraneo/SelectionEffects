@@ -4,9 +4,6 @@
 //
 //  The renderer-agnostic half of the selection effects: given a mask of style
 //  indices and depths, draws outline rings and highlight fills over a frame.
-//  The RealityKit path (`SelectionRenderer`) rasterizes its mask from meshes
-//  and hands it to this type; any other Metal renderer can write its own mask
-//  (a ray marcher, a rasterizer) and do the same.
 //
 
 import CoreGraphics
@@ -18,28 +15,25 @@ import simd
 /// Composites selection outlines and highlights over a rendered frame, from a
 /// selection mask your renderer draws.
 ///
-/// You render the selected objects into two textures the size of the frame:
+/// You render the selected objects into a mask texture (and optionally a mask
+/// depth texture), at full resolution or a lower resolution such as half-res:
 ///
-/// - a **mask**, `r8Uint`, holding at each pixel the 1-based index of the
-///   object's style in `styles` (0 where nothing is selected);
+/// - a **mask**, `r8Uint` or `r16Uint`, holding at each texel the 1-based index
+///   of the object's style in `styles` (0 where nothing is selected);
 /// - optionally a **mask depth**, the nearest selected surface's depth at each
-///   masked pixel (its value elsewhere is ignored).
+///   masked texel (matching the size of `mask`).
 ///
-/// `encode(...)` then grows each outline style's silhouette by its width in
-/// pixels, fills highlight styles, and blends the result over `source` into
-/// `target`. With a mask depth and a **scene depth** (the depth of everything
-/// in the frame), parts of the selection hidden behind other geometry are drawn
-/// at their style's `occludedOpacity`.
+/// `encode(...)` dilates each outline style by its width in target pixels using
+/// tile-skipped `O(R)` separable / threadgroup-tiled compute passes, fills
+/// highlight styles, and blends the result into `target` or directly into a
+/// render pass / `CAMetalDrawable`.
 ///
 /// Depths can be depth textures (`depth32Float`, `depth32Float_stencil8`) or
 /// float color textures (`r32Float`, `r16Float`, read from the red channel), so
 /// a ray marcher can pass its hit distances directly. Both depths must use the
-/// same convention, described by `DepthComparison`. The scene depth can have a
-/// different size from the mask; it's sampled at the matching position.
+/// same convention, described by `DepthComparison`.
 ///
-/// The compositor holds no frame state: it only caches its pipelines and one
-/// intermediate texture per command queue, so one instance can serve several
-/// views. It's safe to call from any thread.
+/// The compositor is safe to call from any thread and can serve several views.
 @available(iOS 15.0, macOS 12.0, tvOS 26.0, visionOS 1.0, *)
 public final class SelectionCompositor: @unchecked Sendable {
 
@@ -53,40 +47,149 @@ public final class SelectionCompositor: @unchecked Sendable {
 			case outline = 0
 			/// A translucent fill over the silhouette (for example, hover).
 			case highlight = 1
+			/// Both an outline ring outside the silhouette and a translucent fill inside.
+			case outlineAndHighlight = 2
 		}
 
 		public var kind: Kind
 		/// sRGB-encoded RGBA, nominally in 0…1 (extended-range values are kept).
 		/// Alpha is the blend opacity.
 		public var color: SIMD4<Float>
-		/// Outline width in pixels, clamped to `0...SelectionCompositor.maxWidth`.
-		/// Keep it 0 for highlights (a nonzero width also draws a ring).
-		public var width: Int
-		/// Highlight coverage in 0…1; multiplies the color's alpha. Ignored for
-		/// outlines.
+		/// Outline width in target frame pixels, clamped to
+		/// `0...Float(SelectionCompositor.maxWidth)`.
+		/// Fractional values are supported and remain resolution-independent when
+		/// using half-res masks. Keep 0 for pure highlights.
+		public var width: Float
+		/// Highlight coverage in 0…1; multiplies the fill color's alpha.
 		public var strength: Float
 		/// Alpha multiplier, 0…1, where the selection is hidden behind other
 		/// geometry: `1` draws it like the rest (X-ray), `0` hides it. Needs a
 		/// mask depth and a scene depth.
 		public var occludedOpacity: Float
+		/// Smoothly anti-aliases the outer edge of the outline ring across a
+		/// 1-pixel band. Defaults to `false` on `.outline(...)` for crisp
+		/// pixel-exact parity, and `true` on point-sized or combined factories.
+		public var antialiased: Bool
+		/// Optional separate fill color (sRGB RGBA) for `.outlineAndHighlight`.
+		/// When `nil`, `color` is used for both ring and fill.
+		public var fillColor: SIMD4<Float>?
 
-		public init(kind: Kind, color: SIMD4<Float>, width: Int, strength: Float, occludedOpacity: Float) {
+		public init(
+			kind: Kind,
+			color: SIMD4<Float>,
+			width: Float,
+			strength: Float,
+			occludedOpacity: Float,
+			antialiased: Bool = false,
+			fillColor: SIMD4<Float>? = nil
+		) {
 			self.kind = kind
 			self.color = color
 			self.width = width
 			self.strength = strength
 			self.occludedOpacity = occludedOpacity
+			self.antialiased = antialiased
+			self.fillColor = fillColor
 		}
 
-		/// A ring of `width` pixels around the silhouette.
-		public static func outline(color: SIMD4<Float>, width: Int = 3, occludedOpacity: Float = 1) -> Style {
-			Style(kind: .outline, color: color, width: width, strength: 1, occludedOpacity: occludedOpacity)
+		public init(
+			kind: Kind,
+			color: SIMD4<Float>,
+			width: Int,
+			strength: Float,
+			occludedOpacity: Float
+		) {
+			self.init(
+				kind: kind,
+				color: color,
+				width: Float(width),
+				strength: strength,
+				occludedOpacity: occludedOpacity
+			)
+		}
+
+		/// A ring of `width` target pixels around the silhouette.
+		public static func outline(
+			color: SIMD4<Float>,
+			width: Float = 3,
+			occludedOpacity: Float = 1,
+			antialiased: Bool = false
+		) -> Style {
+			Style(
+				kind: .outline,
+				color: color,
+				width: width,
+				strength: 1,
+				occludedOpacity: occludedOpacity,
+				antialiased: antialiased
+			)
+		}
+
+		/// A ring of `width` integer target pixels around the silhouette.
+		public static func outline(
+			color: SIMD4<Float>,
+			width: Int,
+			occludedOpacity: Float = 1,
+			antialiased: Bool = false
+		) -> Style {
+			outline(color: color, width: Float(width), occludedOpacity: occludedOpacity, antialiased: antialiased)
+		}
+
+		/// Converts `points` to target frame pixels using `displayScale`
+		/// (for example `contentsScale` or `pixelsPerPoint`).
+		public static func pixels(forPoints points: Float, displayScale: Float) -> Float {
+			guard points.isFinite, displayScale.isFinite, points > 0, displayScale > 0 else { return 0 }
+			return points * displayScale
+		}
+
+		/// A resolution-independent ring sized in `points` at `displayScale`,
+		/// anti-aliased by default for smooth Retina curves even from half-res masks.
+		public static func outline(
+			color: SIMD4<Float>,
+			points: Float,
+			displayScale: Float,
+			occludedOpacity: Float = 1,
+			antialiased: Bool = true
+		) -> Style {
+			Style(
+				kind: .outline,
+				color: color,
+				width: pixels(forPoints: points, displayScale: displayScale),
+				strength: 1,
+				occludedOpacity: occludedOpacity,
+				antialiased: antialiased
+			)
 		}
 
 		/// A translucent fill over the silhouette, covering it by
 		/// `strength × color.a`.
-		public static func highlight(color: SIMD4<Float>, strength: Float = 0.4, occludedOpacity: Float = 0) -> Style {
+		public static func highlight(
+			color: SIMD4<Float>,
+			strength: Float = 0.4,
+			occludedOpacity: Float = 0
+		) -> Style {
 			Style(kind: .highlight, color: color, width: 0, strength: strength, occludedOpacity: occludedOpacity)
+		}
+
+		/// Draws both an outline ring around the silhouette and a translucent
+		/// fill inside it in one pass.
+		public static func outlineAndHighlight(
+			outlineColor: SIMD4<Float>,
+			width: Float = 3,
+			fillColor: SIMD4<Float>? = nil,
+			fillStrength: Float = 0.2,
+			occludedOpacity: Float = 1,
+			antialiased: Bool = true
+		) -> Style {
+			Style(
+				kind: .outlineAndHighlight,
+				color: outlineColor,
+				width: width,
+				strength: fillStrength,
+				occludedOpacity: occludedOpacity,
+				antialiased: antialiased,
+				fillColor: fillColor
+			)
 		}
 	}
 
@@ -120,7 +223,41 @@ public final class SelectionCompositor: @unchecked Sendable {
 		}
 	}
 
-	/// Why `encode(...)` drew nothing.
+	/// Controls sRGB color handling during compositing.
+	public enum ColorEncoding: Hashable, Sendable {
+		/// Uses hardware sRGB semantics when the target pixel format is `_srgb`
+		/// (or compute linear→sRGB fallback on GPUs without `.apple2`), and
+		/// passes linear light through on non-sRGB formats.
+		case automatic
+		/// Keeps all color reads, blends, and writes in linear space.
+		case linear
+		/// Decodes sRGB values from non-`_srgb` unorm textures (such as a
+		/// `.bgra8Unorm` `CAMetalDrawable`), blends in linear light, and
+		/// encodes sRGB on output. Has no extra effect when the target format
+		/// is already `_srgb`.
+		case srgb
+	}
+
+	/// Opaque prepared state produced by `prepareOverlay(...)` for drawing
+	/// inside an active `MTLRenderCommandEncoder` or `MTL4RenderCommandEncoder`.
+	public struct PreparedOverlay: @unchecked Sendable {
+		let targetWidth: Int
+		let targetHeight: Int
+		let mask: any MTLTexture
+		let maskDepth: any MTLTexture
+		let sceneDepth: any MTLTexture
+		let depthKinds: DepthKinds
+		let hasEdge: Bool
+		let hasAnyEffect: Bool
+		let styleCount: Int
+		let directRadiusX: Int
+		let directRadiusY: Int
+		let compositeParamsOffset: Int
+		let depthParams: DepthParams
+		let scratchFrame: SelectionScratch.Frame
+	}
+
+	/// Why encoding failed.
 	public enum CompositorError: Error, Equatable, Sendable {
 		/// The package's shader library couldn't be loaded.
 		case libraryUnavailable
@@ -128,58 +265,89 @@ public final class SelectionCompositor: @unchecked Sendable {
 		case pipelineUnavailable(String)
 		/// A texture has a pixel format the compositor can't read or write.
 		case unsupportedPixelFormat(texture: String, format: MTLPixelFormat)
-		/// A texture's size doesn't match the frame's.
+		/// A texture's size doesn't match the frame's or mask's requirements.
 		case sizeMismatch(texture: String)
-		/// An intermediate texture couldn't be allocated.
+		/// An intermediate texture or buffer couldn't be allocated.
 		case textureAllocationFailed
 		/// The command buffer didn't provide an encoder.
 		case encoderUnavailable
+		/// Metal 4 APIs were invoked on a device that does not support `.metal4`.
+		case metal4Unavailable
 	}
 
-	/// Number of distinct styles a mask can address (indices 1…127; the mask's
-	/// eighth bit is used internally).
-	public static let maxStyles = 127
+	/// Number of distinct styles an `r8Uint` mask can address (indices 1…255).
+	public static let maxStyles = 255
 
-	/// Largest outline width in pixels. The dilate pass scans a (2w+1)²
-	/// neighborhood per pixel, so larger values would stall the GPU.
-	public static let maxWidth = 32
+	/// Number of distinct styles an `r16Uint` mask can address (indices 1…4095).
+	public static let max16BitStyles = 4095
+
+	/// Largest outline width in target pixels.
+	public static let maxWidth = 64
 
 	/// The device the pipelines are built for.
 	public let device: any MTLDevice
 
-	// MARK: - Init
+	// MARK: - Internal state
 
 	// Also holds the RealityKit mask pass (`SelectionRenderer`).
 	let library: any MTLLibrary
 	// 1×1 float texture bound when no depth is given (never read then).
-	private let placeholderDepth: any MTLTexture
+	let placeholderDepth: any MTLTexture
 
-	private struct Pipelines {
-		let dilate: any MTLComputePipelineState
-		let composite: any MTLComputePipelineState
-	}
-
-	private struct DepthKinds: Hashable {
+	struct DepthKinds: Hashable {
 		let maskIsFloat: Bool
 		let sceneIsFloat: Bool
 	}
 
-	private struct EdgeTexture {
-		weak var queue: (any MTLCommandQueue)?
-		let texture: any MTLTexture
+	struct DepthParams {
+		var useSceneDepth: UInt32
+		var reversedZ: UInt32
+		var epsilon: Float
+	}
+
+	struct ComputePipelines {
+		let dilateFast2D: any MTLComputePipelineState
+		let dilateV: any MTLComputePipelineState
+		let dilateTiled2D: any MTLComputePipelineState
+		let composite: any MTLComputePipelineState
+	}
+
+	enum RenderMode: Hashable {
+		case compositeFromSource
+		case alphaBlendedOverlay
+		case directAlphaBlendedOverlay
+	}
+
+	struct RenderKey: Hashable {
+		let maskIsFloat: Bool
+		let sceneIsFloat: Bool
+		let colorFormat: MTLPixelFormat
+		let mode: RenderMode
 	}
 
 	private let lock = NSLock()
-	private var pipelines: [DepthKinds: Pipelines] = [:]
-	// Per command queue, recreated only when the frame size changes. Per queue,
-	// because frames on different queues can run on the GPU at once.
-	private var edgeTextures: [ObjectIdentifier: EdgeTexture] = [:]
+	private var dilateHPipeline: (any MTLComputePipelineState)?
+	private var computePipelines: [DepthKinds: ComputePipelines] = [:]
+	private var renderPipelines: [RenderKey: any MTLRenderPipelineState] = [:]
+	private var queueScratches: [ObjectIdentifier: QueueScratch] = [:]
+	lazy var sharedFallbackScratch = SelectionScratch(device: device)
 	private var loggedSRGBViewFailure = false
+
+	private final class QueueScratch {
+		weak var queue: (any MTLCommandQueue)?
+		let scratch: SelectionScratch
+		init(queue: any MTLCommandQueue, scratch: SelectionScratch) {
+			self.queue = queue
+			self.scratch = scratch
+		}
+	}
 
 	static let logger = Logger(subsystem: "SelectionEffects", category: "SelectionCompositor")
 
+	// MARK: - Init & Preparation
+
 	/// Loads the shaders for `device`. Pipelines are built on first use, or
-	/// ahead of time with `prepare(maskDepthFormat:sceneDepthFormat:)`.
+	/// ahead of time with `prepare(...)`.
 	public init(device: any MTLDevice) throws {
 		self.device = device
 		guard let library = Self.makeLibrary(device: device) else { throw CompositorError.libraryUnavailable }
@@ -188,15 +356,45 @@ public final class SelectionCompositor: @unchecked Sendable {
 		desc.usage = .shaderRead
 		desc.storageMode = .private
 		guard let placeholder = device.makeTexture(descriptor: desc) else { throw CompositorError.textureAllocationFailed }
+		placeholder.label = "SelectionEffects placeholder depth"
 		self.placeholderDepth = placeholder
 	}
 
-	/// Builds the pipelines for these depth formats now, so the first frame
-	/// doesn't compile them. `nil` stands for no depth texture.
-	public func prepare(maskDepthFormat: MTLPixelFormat?, sceneDepthFormat: MTLPixelFormat?) throws {
+	/// Creates a compositor using a caller-supplied compiled `MTLLibrary`
+	/// (containing SelectionEffects' shaders).
+	public init(device: any MTLDevice, library: any MTLLibrary) throws {
+		guard library.device === device else { throw CompositorError.libraryUnavailable }
+		self.device = device
+		self.library = library
+		let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: 1, height: 1, mipmapped: false)
+		desc.usage = .shaderRead
+		desc.storageMode = .private
+		guard let placeholder = device.makeTexture(descriptor: desc) else { throw CompositorError.textureAllocationFailed }
+		placeholder.label = "SelectionEffects placeholder depth"
+		self.placeholderDepth = placeholder
+	}
+
+	/// Builds the compute (and optional render) pipelines for these formats now,
+	/// so the first frame doesn't compile them. `nil` stands for no depth texture.
+	public func prepare(
+		maskDepthFormat: MTLPixelFormat?,
+		sceneDepthFormat: MTLPixelFormat?,
+		colorAttachmentFormat: MTLPixelFormat? = nil
+	) throws {
 		let mask = try maskDepthFormat.map { try Self.depthKind($0, name: "maskDepth") } ?? true
 		let scene = try sceneDepthFormat.map { try Self.depthKind($0, name: "sceneDepth") } ?? mask
-		_ = try pipelines(for: DepthKinds(maskIsFloat: mask, sceneIsFloat: scene))
+		let kinds = DepthKinds(maskIsFloat: mask, sceneIsFloat: scene)
+		_ = try computePipelines(for: kinds)
+		if let colorAttachmentFormat {
+			for mode in [RenderMode.compositeFromSource, .alphaBlendedOverlay, .directAlphaBlendedOverlay] {
+				_ = try renderPipeline(for: RenderKey(
+					maskIsFloat: mask,
+					sceneIsFloat: scene,
+					colorFormat: colorAttachmentFormat,
+					mode: mode
+				))
+			}
+		}
 	}
 
 	/// Whether `texture` can be passed as a mask depth or scene depth.
@@ -204,53 +402,411 @@ public final class SelectionCompositor: @unchecked Sendable {
 		texture.textureType == .type2D && (try? depthKind(texture.pixelFormat, name: "")) != nil
 	}
 
-	// MARK: - Encoding
+	// MARK: - Encoding (Compute)
 
 	/// Encodes the outline and highlight passes, reading `source` and writing
 	/// every pixel of `target`.
 	///
-	/// - Parameters:
-	///   - commandBuffer: Receives two compute passes.
-	///   - source: The rendered frame. Any readable float color format.
-	///   - target: Receives the frame with the effects; the same size as
-	///     `source`, writable from a shader (`.shaderWrite`), and a different
-	///     texture from `source`. An 8-bit sRGB target is written through a
-	///     linear view on GPUs that can't write sRGB from shaders.
-	///   - mask: `r8Uint`, the size of `source`: each pixel's 1-based index into
-	///     `styles`, or 0. Indices beyond `styles` draw nothing.
-	///   - maskDepth: The nearest selected surface's depth, the size of `mask`.
-	///     Without it, the selection is always drawn as visible.
-	///   - sceneDepth: The frame's depth. Without it, the selection is always
-	///     drawn as visible.
-	///   - styles: At most `maxStyles`; extra ones are ignored.
-	///   - depth: How the two depths compare.
-	/// - Throws: `CompositorError` before anything is encoded when an input is
-	///   invalid; `.encoderUnavailable` possibly after the first pass. In both
-	///   cases `target` hasn't been written: copy `source` into it yourself if
-	///   the frame must still be shown.
+	/// Supports full-resolution and mismatched-resolution masks (`mask` can be
+	/// smaller than `source`, such as `0.5×`, with `Style.width` always measured
+	/// in `target` pixels), as well as `.r8Uint` and `.r16Uint` masks.
 	public func encode(
 		commandBuffer: any MTLCommandBuffer,
 		source: any MTLTexture,
 		target: any MTLTexture,
 		mask: any MTLTexture,
-		maskDepth: (any MTLTexture)?,
-		sceneDepth: (any MTLTexture)?,
+		maskDepth: (any MTLTexture)? = nil,
+		sceneDepth: (any MTLTexture)? = nil,
 		styles: [Style],
-		depth: DepthComparison
+		depth: DepthComparison = .standard,
+		colorEncoding: ColorEncoding = .automatic,
+		scratch: SelectionScratch? = nil
 	) throws {
-		let w = source.width, h = source.height
-		guard mask.pixelFormat == .r8Uint else {
-			throw CompositorError.unsupportedPixelFormat(texture: "mask", format: mask.pixelFormat)
-		}
-		guard mask.width == w, mask.height == h else { throw CompositorError.sizeMismatch(texture: "mask") }
-		guard target.width == w, target.height == h else { throw CompositorError.sizeMismatch(texture: "target") }
-		if let maskDepth, maskDepth.width != w || maskDepth.height != h {
-			throw CompositorError.sizeMismatch(texture: "maskDepth")
+		let validated = try validateInputs(
+			targetWidth: source.width,
+			targetHeight: source.height,
+			source: source,
+			target: target,
+			mask: mask,
+			maskDepth: maskDepth,
+			sceneDepth: sceneDepth
+		)
+
+		let scratchPool = scratch ?? defaultScratch(for: commandBuffer.commandQueue)
+		let output = try writableTarget(target)
+
+		let plan = try preparePlan(
+			scratch: scratchPool,
+			targetWidth: target.width,
+			targetHeight: target.height,
+			mask: mask,
+			maskDepth: validated.maskDepth,
+			sceneDepth: validated.sceneDepth,
+			useDepth: validated.useDepth,
+			depthKinds: validated.depthKinds,
+			styles: styles,
+			depth: depth,
+			colorMode: Self.resolveColorMode(
+				encoding: colorEncoding,
+				targetFormat: target.pixelFormat,
+				needsComputeSRGBEncode: output.encodeSRGB
+			),
+			unretainedCycle: false
+		)
+
+		let pipelines = try computePipelines(for: validated.depthKinds)
+
+		if plan.dilateStrategy != .none {
+			try encodeComputeDilation(
+				commandBuffer: commandBuffer,
+				plan: plan,
+				pipelines: pipelines,
+				mask: mask,
+				maskDepth: validated.maskDepth,
+				sceneDepth: validated.sceneDepth
+			)
 		}
 
-		// Without a mask depth there is nothing to compare: bind placeholders
-		// and switch the comparison off. Without a scene depth, the mask depth
-		// stands in for it, unused.
+		guard let composite = commandBuffer.makeComputeCommandEncoder() else {
+			throw CompositorError.encoderUnavailable
+		}
+		composite.label = "SelectionEffects composite"
+		composite.setComputePipelineState(pipelines.composite)
+		composite.setTexture(source, index: 0)
+		composite.setTexture(plan.frame.edge, index: 1)
+		composite.setTexture(output.texture, index: 2)
+		composite.setTexture(mask, index: 3)
+		composite.setTexture(validated.maskDepth, index: validated.depthKinds.maskIsFloat ? 6 : 4)
+		composite.setTexture(validated.sceneDepth, index: validated.depthKinds.sceneIsFloat ? 7 : 5)
+		composite.setBuffer(plan.frame.parameters, offset: 0, index: 0)
+		composite.setBuffer(plan.frame.parameters, offset: plan.compositeParamsOffset, index: 1)
+		Self.dispatch16x16(composite, w: target.width, h: target.height, pipeline: pipelines.composite)
+		composite.endEncoding()
+
+		let retainedFrame = plan.frame
+		commandBuffer.addCompletedHandler { _ in _ = retainedFrame }
+	}
+
+	// MARK: - Encoding (Zero-Copy Render Pass)
+
+	/// Encodes dilation (when needed) and a full-screen fragment composite from
+	/// `source` directly into `renderPassDescriptor`'s color attachment 0
+	/// (for example a `CAMetalDrawable.texture`, without requiring `.shaderWrite`
+	/// or a trailing copy pass).
+	public func encode(
+		commandBuffer: any MTLCommandBuffer,
+		source: any MTLTexture,
+		renderPassDescriptor: MTLRenderPassDescriptor,
+		mask: any MTLTexture,
+		maskDepth: (any MTLTexture)? = nil,
+		sceneDepth: (any MTLTexture)? = nil,
+		styles: [Style],
+		depth: DepthComparison = .standard,
+		colorEncoding: ColorEncoding = .automatic,
+		scratch: SelectionScratch? = nil
+	) throws {
+		guard let attachment = renderPassDescriptor.colorAttachments[0],
+			let targetTexture = attachment.texture else {
+			throw CompositorError.sizeMismatch(texture: "renderPassDescriptor.colorAttachments[0]")
+		}
+		let validated = try validateInputs(
+			targetWidth: targetTexture.width,
+			targetHeight: targetTexture.height,
+			source: source,
+			target: nil,
+			mask: mask,
+			maskDepth: maskDepth,
+			sceneDepth: sceneDepth
+		)
+
+		let scratchPool = scratch ?? defaultScratch(for: commandBuffer.commandQueue)
+		let plan = try preparePlan(
+			scratch: scratchPool,
+			targetWidth: targetTexture.width,
+			targetHeight: targetTexture.height,
+			mask: mask,
+			maskDepth: validated.maskDepth,
+			sceneDepth: validated.sceneDepth,
+			useDepth: validated.useDepth,
+			depthKinds: validated.depthKinds,
+			styles: styles,
+			depth: depth,
+			colorMode: Self.resolveColorMode(
+				encoding: colorEncoding,
+				targetFormat: targetTexture.pixelFormat,
+				needsComputeSRGBEncode: false
+			),
+			unretainedCycle: false
+		)
+
+		if plan.dilateStrategy != .none {
+			let pipelines = try computePipelines(for: validated.depthKinds)
+			try encodeComputeDilation(
+				commandBuffer: commandBuffer,
+				plan: plan,
+				pipelines: pipelines,
+				mask: mask,
+				maskDepth: validated.maskDepth,
+				sceneDepth: validated.sceneDepth
+			)
+		}
+
+		let renderPipeline = try renderPipeline(for: RenderKey(
+			maskIsFloat: validated.depthKinds.maskIsFloat,
+			sceneIsFloat: validated.depthKinds.sceneIsFloat,
+			colorFormat: targetTexture.pixelFormat,
+			mode: .compositeFromSource
+		))
+
+		guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+			throw CompositorError.encoderUnavailable
+		}
+		encoder.label = "SelectionEffects composite pass"
+		encoder.setRenderPipelineState(renderPipeline)
+		encoder.setFragmentTexture(source, index: 0)
+		encoder.setFragmentTexture(plan.frame.edge, index: 1)
+		encoder.setFragmentTexture(mask, index: 3)
+		encoder.setFragmentTexture(validated.maskDepth, index: validated.depthKinds.maskIsFloat ? 6 : 4)
+		encoder.setFragmentTexture(validated.sceneDepth, index: validated.depthKinds.sceneIsFloat ? 7 : 5)
+		encoder.setFragmentBuffer(plan.frame.parameters, offset: 0, index: 0)
+		encoder.setFragmentBuffer(plan.frame.parameters, offset: plan.compositeParamsOffset, index: 1)
+		encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+		encoder.endEncoding()
+
+		let retainedFrame = plan.frame
+		commandBuffer.addCompletedHandler { _ in _ = retainedFrame }
+	}
+
+	/// Step 1 for in-pass rendering: encodes the fast mask-resolution dilation
+	/// into `commandBuffer` before you begin your render pass. Pass the returned
+	/// `PreparedOverlay` to `encodeOverlay(into:overlay:...)` inside your active
+	/// `MTLRenderCommandEncoder`.
+	public func prepareOverlay(
+		commandBuffer: any MTLCommandBuffer,
+		targetSize: (width: Int, height: Int),
+		mask: any MTLTexture,
+		maskDepth: (any MTLTexture)? = nil,
+		sceneDepth: (any MTLTexture)? = nil,
+		styles: [Style],
+		depth: DepthComparison = .standard,
+		colorAttachmentFormat: MTLPixelFormat = .bgra8Unorm,
+		colorEncoding: ColorEncoding = .automatic,
+		scratch: SelectionScratch? = nil
+	) throws -> PreparedOverlay {
+		let validated = try validateInputs(
+			targetWidth: targetSize.width,
+			targetHeight: targetSize.height,
+			source: nil,
+			target: nil,
+			mask: mask,
+			maskDepth: maskDepth,
+			sceneDepth: sceneDepth
+		)
+
+		let scratchPool = scratch ?? defaultScratch(for: commandBuffer.commandQueue)
+		let plan = try preparePlan(
+			scratch: scratchPool,
+			targetWidth: targetSize.width,
+			targetHeight: targetSize.height,
+			mask: mask,
+			maskDepth: validated.maskDepth,
+			sceneDepth: validated.sceneDepth,
+			useDepth: validated.useDepth,
+			depthKinds: validated.depthKinds,
+			styles: styles,
+			depth: depth,
+			colorMode: Self.resolveOverlayColorMode(
+				encoding: colorEncoding,
+				targetFormat: colorAttachmentFormat
+			),
+			unretainedCycle: false
+		)
+
+		if plan.dilateStrategy != .none {
+			let pipelines = try computePipelines(for: validated.depthKinds)
+			try encodeComputeDilation(
+				commandBuffer: commandBuffer,
+				plan: plan,
+				pipelines: pipelines,
+				mask: mask,
+				maskDepth: validated.maskDepth,
+				sceneDepth: validated.sceneDepth
+			)
+		}
+
+		let retainedFrame = plan.frame
+		commandBuffer.addCompletedHandler { _ in _ = retainedFrame }
+
+		return PreparedOverlay(
+			targetWidth: targetSize.width,
+			targetHeight: targetSize.height,
+			mask: mask,
+			maskDepth: validated.maskDepth,
+			sceneDepth: validated.sceneDepth,
+			depthKinds: validated.depthKinds,
+			hasEdge: plan.dilateStrategy != .none,
+			hasAnyEffect: plan.hasAnyEffect,
+			styleCount: plan.styleCount,
+			directRadiusX: plan.rx,
+			directRadiusY: plan.ry,
+			compositeParamsOffset: plan.compositeParamsOffset,
+			depthParams: plan.depthParams,
+			scratchFrame: plan.frame
+		)
+	}
+
+	/// Step 2 for in-pass rendering: draws the prepared selection overlay directly
+	/// onto the active render encoder's color attachment using hardware alpha
+	/// blending (discarding non-effect pixels in tile memory).
+	public func encodeOverlay(
+		into encoder: any MTLRenderCommandEncoder,
+		overlay: PreparedOverlay,
+		colorAttachmentFormat: MTLPixelFormat
+	) throws {
+		guard overlay.hasAnyEffect else { return }
+		let pipeline = try renderPipeline(for: RenderKey(
+			maskIsFloat: overlay.depthKinds.maskIsFloat,
+			sceneIsFloat: overlay.depthKinds.sceneIsFloat,
+			colorFormat: colorAttachmentFormat,
+			mode: .alphaBlendedOverlay
+		))
+		encoder.setRenderPipelineState(pipeline)
+		encoder.setFragmentTexture(overlay.scratchFrame.edge, index: 1)
+		encoder.setFragmentTexture(overlay.mask, index: 3)
+		encoder.setFragmentTexture(overlay.maskDepth, index: overlay.depthKinds.maskIsFloat ? 6 : 4)
+		encoder.setFragmentTexture(overlay.sceneDepth, index: overlay.depthKinds.sceneIsFloat ? 7 : 5)
+		encoder.setFragmentBuffer(overlay.scratchFrame.parameters, offset: 0, index: 0)
+		encoder.setFragmentBuffer(overlay.scratchFrame.parameters, offset: overlay.compositeParamsOffset, index: 1)
+		encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+	}
+
+	/// Encodes a single-pass alpha-blended overlay directly inside an already-open
+	/// `MTLRenderCommandEncoder` without a prior compute dilation pass.
+	/// Ideal for thin half-res masks (`width <= 6` target pixels).
+	public func encodeDirectOverlay(
+		into encoder: any MTLRenderCommandEncoder,
+		targetSize: (width: Int, height: Int),
+		mask: any MTLTexture,
+		maskDepth: (any MTLTexture)? = nil,
+		sceneDepth: (any MTLTexture)? = nil,
+		styles: [Style],
+		depth: DepthComparison = .standard,
+		colorAttachmentFormat: MTLPixelFormat,
+		colorEncoding: ColorEncoding = .automatic,
+		scratch: SelectionScratch? = nil
+	) throws {
+		let validated = try validateInputs(
+			targetWidth: targetSize.width,
+			targetHeight: targetSize.height,
+			source: nil,
+			target: nil,
+			mask: mask,
+			maskDepth: maskDepth,
+			sceneDepth: sceneDepth
+		)
+
+		let scratchPool = scratch ?? sharedFallbackScratch
+		let plan = try preparePlan(
+			scratch: scratchPool,
+			targetWidth: targetSize.width,
+			targetHeight: targetSize.height,
+			mask: mask,
+			maskDepth: validated.maskDepth,
+			sceneDepth: validated.sceneDepth,
+			useDepth: validated.useDepth,
+			depthKinds: validated.depthKinds,
+			styles: styles,
+			depth: depth,
+			colorMode: Self.resolveOverlayColorMode(
+				encoding: colorEncoding,
+				targetFormat: colorAttachmentFormat
+			),
+			unretainedCycle: scratch == nil,
+			skipDilationAllocation: true
+		)
+		guard plan.hasAnyEffect else { return }
+
+		let pipeline = try renderPipeline(for: RenderKey(
+			maskIsFloat: validated.depthKinds.maskIsFloat,
+			sceneIsFloat: validated.depthKinds.sceneIsFloat,
+			colorFormat: colorAttachmentFormat,
+			mode: .directAlphaBlendedOverlay
+		))
+		encoder.setRenderPipelineState(pipeline)
+		encoder.setFragmentTexture(mask, index: 3)
+		encoder.setFragmentTexture(validated.maskDepth, index: validated.depthKinds.maskIsFloat ? 6 : 4)
+		encoder.setFragmentTexture(validated.sceneDepth, index: validated.depthKinds.sceneIsFloat ? 7 : 5)
+		encoder.setFragmentBuffer(plan.frame.parameters, offset: 0, index: 0)
+		encoder.setFragmentBuffer(plan.frame.parameters, offset: plan.compositeParamsOffset, index: 1)
+		encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+	}
+
+	// MARK: - Internal Planning & Dispatch
+
+	enum DilateStrategy {
+		case none
+		case fast2D
+		case separableHV
+		case tiled2D
+	}
+
+	struct ValidatedInputs {
+		let maskDepth: any MTLTexture
+		let sceneDepth: any MTLTexture
+		let useDepth: Bool
+		let depthKinds: DepthKinds
+	}
+
+	struct ExecutionPlan {
+		let frame: SelectionScratch.Frame
+		let dilateStrategy: DilateStrategy
+		let rx: Int
+		let ry: Int
+		let styleCount: Int
+		let hasAnyEffect: Bool
+		let dilateParamsOffset: Int
+		let compositeParamsOffset: Int
+		let depthParams: DepthParams
+	}
+
+	func validateInputs(
+		targetWidth: Int,
+		targetHeight: Int,
+		source: (any MTLTexture)?,
+		target: (any MTLTexture)?,
+		mask: any MTLTexture,
+		maskDepth: (any MTLTexture)?,
+		sceneDepth: (any MTLTexture)?
+	) throws -> ValidatedInputs {
+		guard targetWidth > 0, targetHeight > 0 else {
+			throw CompositorError.sizeMismatch(texture: "target")
+		}
+		if let source {
+			guard source !== target else {
+				throw CompositorError.sizeMismatch(texture: "target")
+			}
+			guard source.width == targetWidth, source.height == targetHeight else {
+				throw CompositorError.sizeMismatch(texture: "source")
+			}
+		}
+		if let target {
+			guard target.width == targetWidth, target.height == targetHeight else {
+				throw CompositorError.sizeMismatch(texture: "target")
+			}
+		}
+		guard mask.pixelFormat == .r8Uint || mask.pixelFormat == .r16Uint else {
+			throw CompositorError.unsupportedPixelFormat(texture: "mask", format: mask.pixelFormat)
+		}
+		guard mask.width > 0, mask.height > 0 else {
+			throw CompositorError.sizeMismatch(texture: "mask")
+		}
+		if let maskDepth, maskDepth.width != mask.width || maskDepth.height != mask.height {
+			throw CompositorError.sizeMismatch(texture: "maskDepth")
+		}
+		if let sceneDepth, sceneDepth.width <= 0 || sceneDepth.height <= 0 {
+			throw CompositorError.sizeMismatch(texture: "sceneDepth")
+		}
+
 		let useDepth = maskDepth != nil && sceneDepth != nil
 		let maskDepthTexture = maskDepth ?? placeholderDepth
 		let sceneDepthTexture = (useDepth ? sceneDepth : nil) ?? maskDepthTexture
@@ -258,88 +814,304 @@ public final class SelectionCompositor: @unchecked Sendable {
 			maskIsFloat: try Self.depthKind(maskDepthTexture.pixelFormat, name: "maskDepth"),
 			sceneIsFloat: try Self.depthKind(sceneDepthTexture.pixelFormat, name: "sceneDepth")
 		)
-		let pipelines = try pipelines(for: kinds)
-		let output = try writableTarget(target)
-		let edge = try edgeTexture(queue: commandBuffer.commandQueue, w: w, h: h)
+		return ValidatedInputs(
+			maskDepth: maskDepthTexture,
+			sceneDepth: sceneDepthTexture,
+			useDepth: useDepth,
+			depthKinds: kinds
+		)
+	}
 
-		var gpuStyles = Self.gpuStyles(Array(styles.prefix(Self.maxStyles)))
-		// Pad to every index the mask can hold, so any index reads a style
-		// (padding draws nothing: width 0, outline kind).
-		gpuStyles += Array(repeating: Self.emptyStyle, count: Self.maxStyles + 1 - gpuStyles.count)
-		var maxWidth = gpuStyles.map(\.width).max() ?? 0
-		var depthParams = DepthParams(
+	func preparePlan(
+		scratch: SelectionScratch,
+		targetWidth: Int,
+		targetHeight: Int,
+		mask: any MTLTexture,
+		maskDepth: any MTLTexture,
+		sceneDepth: any MTLTexture,
+		useDepth: Bool,
+		depthKinds: DepthKinds,
+		styles: [Style],
+		depth: DepthComparison,
+		colorMode: UInt32,
+		unretainedCycle: Bool,
+		skipDilationAllocation: Bool = false
+	) throws -> ExecutionPlan {
+		let maxAllowedStyles = mask.pixelFormat == .r16Uint ? Self.max16BitStyles : Self.maxStyles
+		let clampedStyles = Array(styles.prefix(maxAllowedStyles))
+		let gpuStyles = Self.gpuStyles(clampedStyles)
+
+		let scaleX = Float(targetWidth) / Float(mask.width)
+		let scaleY = Float(targetHeight) / Float(mask.height)
+		let isFullRes = mask.width == targetWidth && mask.height == targetHeight
+		let margin: Float = isFullRes ? 0.0 : 0.75 * max(scaleX, scaleY)
+
+		var effectiveWidths: [Float] = []
+		var maxEffectiveWidth: Float = 0
+		var hasAnyEffect = false
+
+		for style in gpuStyles.dropFirst() {
+			if style.kind != 1 && style.width > 0 && style.color.w > 0 {
+				hasAnyEffect = true
+			}
+			if style.kind != 0 && style.strength > 0 {
+				let fc = style.kind == 2 ? style.fillColor : style.color
+				if fc.w > 0 { hasAnyEffect = true }
+			}
+			if style.kind != 1 && style.width > 0 {
+				let eff = style.width + (style.antialiased != 0 ? 0.5 : 0.0)
+				maxEffectiveWidth = max(maxEffectiveWidth, eff)
+				if !effectiveWidths.contains(where: { abs($0 - eff) < 1e-4 }) {
+					effectiveWidths.append(eff)
+				}
+			}
+		}
+
+		let rx: Int
+		let ry: Int
+		if maxEffectiveWidth > 0 {
+			if isFullRes {
+				rx = Int(ceil(maxEffectiveWidth))
+				ry = Int(ceil(maxEffectiveWidth))
+			} else {
+				let totalX = maxEffectiveWidth + margin
+				let totalY = maxEffectiveWidth + margin
+				rx = max(1, Int(ceil(max(0, totalX - 0.5) / max(scaleX, 0.01) + 0.5)))
+				ry = max(1, Int(ceil(max(0, totalY - 0.5) / max(scaleY, 0.01) + 0.5)))
+			}
+		} else {
+			rx = 0
+			ry = 0
+		}
+
+		let maxR = max(rx, ry)
+		let strategy: DilateStrategy
+		if skipDilationAllocation || maxR == 0 {
+			strategy = .none
+		} else if maxR <= 4 {
+			strategy = .fast2D
+		} else if effectiveWidths.count <= 2 && maxR <= 64 {
+			strategy = .separableHV
+		} else {
+			strategy = .tiled2D
+		}
+
+		let sortedEff = effectiveWidths.sorted()
+		let slotWidths = SIMD2<Float>(
+			sortedEff.first ?? 0,
+			sortedEff.count > 1 ? sortedEff[1] : 0
+		)
+
+		let stylesBytes = gpuStyles.count * MemoryLayout<GPUStyle>.stride
+		let dilateOffset = Self.align256(stylesBytes)
+		let compositeOffset = dilateOffset + Self.align256(MemoryLayout<DilateParams>.stride)
+		let totalParamBytes = compositeOffset + Self.align256(MemoryLayout<CompositeParams>.stride)
+
+		let frame = try scratch.acquireFrame(
+			maskWidth: mask.width,
+			maskHeight: mask.height,
+			needsSeparableH: strategy == .separableHV,
+			parameterLength: totalParamBytes,
+			unretainedCycle: unretainedCycle
+		)
+
+		let contents = frame.parameters.contents()
+		gpuStyles.withUnsafeBytes { bytes in
+			contents.copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+		}
+
+		var dilateParams = DilateParams(
+			maskSize: SIMD2(UInt32(mask.width), UInt32(mask.height)),
+			targetSize: SIMD2(UInt32(targetWidth), UInt32(targetHeight)),
+			slotWidths: slotWidths,
+			rx: Int32(rx),
+			ry: Int32(ry),
+			styleCount: UInt32(gpuStyles.count),
 			useSceneDepth: useDepth ? 1 : 0,
 			reversedZ: depth.nearerIsLarger ? 1 : 0,
 			epsilon: depth.epsilon
 		)
+		withUnsafeBytes(of: &dilateParams) { bytes in
+			contents.advanced(by: dilateOffset).copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+		}
 
-		// Pass 2 — grow outline rings around the silhouettes.
-		guard let dilate = commandBuffer.makeComputeCommandEncoder() else { throw CompositorError.encoderUnavailable }
-		dilate.setComputePipelineState(pipelines.dilate)
-		dilate.setTexture(mask, index: 0)
-		dilate.setTexture(edge, index: 1)
-		dilate.setTexture(maskDepthTexture, index: kinds.maskIsFloat ? 6 : 2)
-		dilate.setTexture(sceneDepthTexture, index: kinds.sceneIsFloat ? 7 : 3)
-		dilate.setBytes(&maxWidth, length: MemoryLayout<Int32>.size, index: 0)
-		gpuStyles.withUnsafeBytes { dilate.setBytes($0.baseAddress!, length: $0.count, index: 1) }
-		dilate.setBytes(&depthParams, length: MemoryLayout<DepthParams>.stride, index: 2)
-		Self.dispatch(dilate, w: w, h: h)
-		dilate.endEncoding()
+		var compositeParams = CompositeParams(
+			targetSize: SIMD2(UInt32(targetWidth), UInt32(targetHeight)),
+			maskSize: SIMD2(UInt32(mask.width), UInt32(mask.height)),
+			styleCount: UInt32(gpuStyles.count),
+			hasEdge: strategy == .none ? 0 : 1,
+			colorMode: colorMode,
+			useSceneDepth: useDepth ? 1 : 0,
+			reversedZ: depth.nearerIsLarger ? 1 : 0,
+			epsilon: depth.epsilon,
+			directRadiusX: Int32(rx),
+			directRadiusY: Int32(ry)
+		)
+		withUnsafeBytes(of: &compositeParams) { bytes in
+			contents.advanced(by: compositeOffset).copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+		}
 
-		// Pass 3 — blend rings and highlight fills over the source frame.
-		guard let composite = commandBuffer.makeComputeCommandEncoder() else { throw CompositorError.encoderUnavailable }
-		composite.setComputePipelineState(pipelines.composite)
-		composite.setTexture(source, index: 0)
-		composite.setTexture(edge, index: 1)
-		composite.setTexture(output.texture, index: 2)
-		composite.setTexture(mask, index: 3)
-		composite.setTexture(maskDepthTexture, index: kinds.maskIsFloat ? 6 : 4)
-		composite.setTexture(sceneDepthTexture, index: kinds.sceneIsFloat ? 7 : 5)
-		gpuStyles.withUnsafeBytes { composite.setBytes($0.baseAddress!, length: $0.count, index: 0) }
-		var encodeSRGB: UInt32 = output.encodeSRGB ? 1 : 0
-		composite.setBytes(&encodeSRGB, length: MemoryLayout<UInt32>.size, index: 1)
-		composite.setBytes(&depthParams, length: MemoryLayout<DepthParams>.stride, index: 2)
-		Self.dispatch(composite, w: w, h: h)
-		composite.endEncoding()
+		return ExecutionPlan(
+			frame: frame,
+			dilateStrategy: strategy,
+			rx: rx,
+			ry: ry,
+			styleCount: gpuStyles.count,
+			hasAnyEffect: hasAnyEffect,
+			dilateParamsOffset: dilateOffset,
+			compositeParamsOffset: compositeOffset,
+			depthParams: DepthParams(
+				useSceneDepth: useDepth ? 1 : 0,
+				reversedZ: depth.nearerIsLarger ? 1 : 0,
+				epsilon: depth.epsilon
+			)
+		)
+	}
+
+	private func encodeComputeDilation(
+		commandBuffer: any MTLCommandBuffer,
+		plan: ExecutionPlan,
+		pipelines: ComputePipelines,
+		mask: any MTLTexture,
+		maskDepth: any MTLTexture,
+		sceneDepth: any MTLTexture
+	) throws {
+		let mw = mask.width
+		let mh = mask.height
+		let depthKinds = DepthKinds(
+			maskIsFloat: try Self.depthKind(maskDepth.pixelFormat, name: "maskDepth"),
+			sceneIsFloat: try Self.depthKind(sceneDepth.pixelFormat, name: "sceneDepth")
+		)
+
+		switch plan.dilateStrategy {
+		case .none:
+			return
+
+		case .fast2D, .tiled2D:
+			let pipeline = plan.dilateStrategy == .fast2D ? pipelines.dilateFast2D : pipelines.dilateTiled2D
+			guard let enc = commandBuffer.makeComputeCommandEncoder() else {
+				throw CompositorError.encoderUnavailable
+			}
+			enc.label = plan.dilateStrategy == .fast2D ? "SelectionEffects dilateFast2D" : "SelectionEffects dilateTiled2D"
+			enc.setComputePipelineState(pipeline)
+			enc.setTexture(mask, index: 0)
+			enc.setTexture(plan.frame.edge, index: 1)
+			enc.setTexture(maskDepth, index: depthKinds.maskIsFloat ? 6 : 2)
+			enc.setTexture(sceneDepth, index: depthKinds.sceneIsFloat ? 7 : 3)
+			enc.setBuffer(plan.frame.parameters, offset: plan.dilateParamsOffset, index: 0)
+			enc.setBuffer(plan.frame.parameters, offset: 0, index: 1)
+			Self.dispatch16x16(enc, w: mw, h: mh, pipeline: pipeline)
+			enc.endEncoding()
+
+		case .separableHV:
+			guard let edgeH = plan.frame.separableH else {
+				throw CompositorError.textureAllocationFailed
+			}
+			let dilateH = try dilateHPipelineState()
+			guard let encH = commandBuffer.makeComputeCommandEncoder() else {
+				throw CompositorError.encoderUnavailable
+			}
+			encH.label = "SelectionEffects dilateH"
+			encH.setComputePipelineState(dilateH)
+			encH.setTexture(mask, index: 0)
+			encH.setTexture(edgeH, index: 1)
+			encH.setBuffer(plan.frame.parameters, offset: plan.dilateParamsOffset, index: 0)
+			encH.setBuffer(plan.frame.parameters, offset: 0, index: 1)
+			Self.dispatch16x16(encH, w: mw, h: mh, pipeline: dilateH)
+			encH.endEncoding()
+
+			guard let encV = commandBuffer.makeComputeCommandEncoder() else {
+				throw CompositorError.encoderUnavailable
+			}
+			encV.label = "SelectionEffects dilateV"
+			encV.setComputePipelineState(pipelines.dilateV)
+			encV.setTexture(mask, index: 0)
+			encV.setTexture(edgeH, index: 1)
+			encV.setTexture(plan.frame.edge, index: 4)
+			encV.setTexture(maskDepth, index: depthKinds.maskIsFloat ? 6 : 2)
+			encV.setTexture(sceneDepth, index: depthKinds.sceneIsFloat ? 7 : 3)
+			encV.setBuffer(plan.frame.parameters, offset: plan.dilateParamsOffset, index: 0)
+			encV.setBuffer(plan.frame.parameters, offset: 0, index: 1)
+			Self.dispatch8x16(encV, w: mw, h: mh)
+			encV.endEncoding()
+		}
 	}
 
 	// MARK: - Shader-side types
 
-	/// Shader-side style, matching `SelectionStyle` in OutlineShaders.metal (32 bytes).
+	/// Shader-side style, matching `SelectionStyle` in OutlineShaders.metal (64 bytes).
 	struct GPUStyle: Equatable {
 		var color: SIMD4<Float>
+		var fillColor: SIMD4<Float>
 		var occludedOpacity: Float
 		var strength: Float
+		var width: Float
 		var kind: UInt32
-		var width: Int32
+		var antialiased: UInt32
+		var _pad0: UInt32 = 0
+		var _pad1: UInt32 = 0
+		var _pad2: UInt32 = 0
 	}
 
-	/// Matches `DepthParams` in OutlineShaders.metal.
-	struct DepthParams {
+	/// Matches `DilateParams` in OutlineShaders.metal (48 bytes).
+	struct DilateParams {
+		var maskSize: SIMD2<UInt32>
+		var targetSize: SIMD2<UInt32>
+		var slotWidths: SIMD2<Float>
+		var rx: Int32
+		var ry: Int32
+		var styleCount: UInt32
 		var useSceneDepth: UInt32
 		var reversedZ: UInt32
 		var epsilon: Float
 	}
 
-	static let emptyStyle = GPUStyle(color: .zero, occludedOpacity: 1, strength: 0, kind: 0, width: 0)
+	/// Matches `CompositeParams` in OutlineShaders.metal (48 bytes).
+	struct CompositeParams {
+		var targetSize: SIMD2<UInt32>
+		var maskSize: SIMD2<UInt32>
+		var styleCount: UInt32
+		var hasEdge: UInt32
+		var colorMode: UInt32
+		var useSceneDepth: UInt32
+		var reversedZ: UInt32
+		var epsilon: Float
+		var directRadiusX: Int32
+		var directRadiusY: Int32
+	}
+
+	static let emptyStyle = GPUStyle(
+		color: .zero,
+		fillColor: .zero,
+		occludedOpacity: 1,
+		strength: 0,
+		width: 0,
+		kind: 0,
+		antialiased: 0
+	)
 
 	/// Per-style shader inputs, indexed by style (index 0 is unused), with
 	/// colors converted to linear and widths clamped.
 	static func gpuStyles(_ styles: [Style]) -> [GPUStyle] {
 		[emptyStyle]
-			+ styles.map {
-				GPUStyle(
-					color: linear(fromSRGB: $0.color),
-					occludedOpacity: min(max($0.occludedOpacity, 0), 1),
-					strength: min(max($0.strength, 0), 1),
-					kind: $0.kind.rawValue,
-					width: Int32(clampWidth($0.width))
+			+ styles.map { style in
+				let linearColor = linear(fromSRGB: style.color)
+				let linearFill = style.fillColor.map { linear(fromSRGB: $0) } ?? linearColor
+				return GPUStyle(
+					color: linearColor,
+					fillColor: linearFill,
+					occludedOpacity: min(max(style.occludedOpacity, 0), 1),
+					strength: min(max(style.strength, 0), 1),
+					width: clampWidth(style.width),
+					kind: style.kind.rawValue,
+					antialiased: style.antialiased ? 1 : 0
 				)
 			}
 	}
 
-	static func clampWidth(_ width: Int) -> Int {
-		min(max(width, 0), maxWidth)
+	static func clampWidth(_ width: Float) -> Float {
+		guard width.isFinite else { return 0 }
+		return min(max(width, 0), Float(maxWidth))
 	}
 
 	/// sRGB-encoded RGBA → linear RGB (alpha unchanged). Extended-range
@@ -376,9 +1148,52 @@ public final class SelectionCompositor: @unchecked Sendable {
 
 	// MARK: - Helpers
 
-	/// Whether a depth input of `format` is read as a float color texture
-	/// (true) or as a depth texture (false).
-	private static func depthKind(_ format: MTLPixelFormat, name: String) throws -> Bool {
+	private static func align256(_ bytes: Int) -> Int {
+		(bytes + 255) & ~255
+	}
+
+	static func isSRGBFormat(_ format: MTLPixelFormat) -> Bool {
+		format == .bgra8Unorm_srgb || format == .rgba8Unorm_srgb
+	}
+
+	static func resolveColorMode(
+		encoding: ColorEncoding,
+		targetFormat: MTLPixelFormat,
+		needsComputeSRGBEncode: Bool
+	) -> UInt32 {
+		switch encoding {
+		case .linear:
+			return 0
+		case .automatic:
+			return needsComputeSRGBEncode ? 1 : 0
+		case .srgb:
+			if isSRGBFormat(targetFormat) {
+				return needsComputeSRGBEncode ? 1 : 0
+			}
+			// Non-sRGB unorm format holding sRGB-encoded pixels: decode source, blend in linear, encode sRGB.
+			if targetFormat == .bgra8Unorm || targetFormat == .rgba8Unorm {
+				return 2
+			}
+			return 0
+		}
+	}
+
+	static func resolveOverlayColorMode(
+		encoding: ColorEncoding,
+		targetFormat: MTLPixelFormat
+	) -> UInt32 {
+		switch encoding {
+		case .linear, .automatic:
+			return 0
+		case .srgb:
+			if targetFormat == .bgra8Unorm || targetFormat == .rgba8Unorm {
+				return 1
+			}
+			return 0
+		}
+	}
+
+	static func depthKind(_ format: MTLPixelFormat, name: String) throws -> Bool {
 		switch format {
 		case .depth32Float, .depth32Float_stencil8: return false
 		case .r32Float, .r16Float: return true
@@ -386,9 +1201,57 @@ public final class SelectionCompositor: @unchecked Sendable {
 		}
 	}
 
-	private func pipelines(for kinds: DepthKinds) throws -> Pipelines {
+	func cachedDilateHPipeline() -> (any MTLComputePipelineState)? {
+		lock.withLock { dilateHPipeline }
+	}
+
+	func storeDilateHPipeline(_ pipeline: any MTLComputePipelineState) -> any MTLComputePipelineState {
+		lock.withLock {
+			if let existing = dilateHPipeline { return existing }
+			dilateHPipeline = pipeline
+			return pipeline
+		}
+	}
+
+	func cachedComputePipelines(for kinds: DepthKinds) -> ComputePipelines? {
+		lock.withLock { computePipelines[kinds] }
+	}
+
+	func storeComputePipelines(_ built: ComputePipelines, for kinds: DepthKinds) -> ComputePipelines {
+		lock.withLock {
+			if let existing = computePipelines[kinds] { return existing }
+			computePipelines[kinds] = built
+			return built
+		}
+	}
+
+	func cachedRenderPipeline(for key: RenderKey) -> (any MTLRenderPipelineState)? {
+		lock.withLock { renderPipelines[key] }
+	}
+
+	func storeRenderPipeline(_ built: any MTLRenderPipelineState, for key: RenderKey) -> any MTLRenderPipelineState {
+		lock.withLock {
+			if let existing = renderPipelines[key] { return existing }
+			renderPipelines[key] = built
+			return built
+		}
+	}
+
+	func dilateHPipelineState() throws -> any MTLComputePipelineState {
 		try lock.withLock {
-			if let cached = pipelines[kinds] { return cached }
+			if let dilateHPipeline { return dilateHPipeline }
+			guard let fn = library.makeFunction(name: "outlineDilateH") else {
+				throw CompositorError.pipelineUnavailable("outlineDilateH")
+			}
+			let pipeline = try device.makeComputePipelineState(function: fn)
+			dilateHPipeline = pipeline
+			return pipeline
+		}
+	}
+
+	func computePipelines(for kinds: DepthKinds) throws -> ComputePipelines {
+		try lock.withLock {
+			if let cached = computePipelines[kinds] { return cached }
 			let constants = MTLFunctionConstantValues()
 			var maskIsFloat = kinds.maskIsFloat, sceneIsFloat = kinds.sceneIsFloat
 			constants.setConstantValue(&maskIsFloat, type: .bool, index: 0)
@@ -402,9 +1265,63 @@ public final class SelectionCompositor: @unchecked Sendable {
 					throw CompositorError.pipelineUnavailable(name)
 				}
 			}
-			let built = Pipelines(dilate: try make("outlineDilate"), composite: try make("outlineComposite"))
-			pipelines[kinds] = built
+			let built = ComputePipelines(
+				dilateFast2D: try make("outlineDilateFast2D"),
+				dilateV: try make("outlineDilateV"),
+				dilateTiled2D: try make("outlineDilateTiled2D"),
+				composite: try make("outlineComposite")
+			)
+			computePipelines[kinds] = built
 			return built
+		}
+	}
+
+	func renderPipeline(for key: RenderKey) throws -> any MTLRenderPipelineState {
+		try lock.withLock {
+			if let cached = renderPipelines[key] { return cached }
+			let constants = MTLFunctionConstantValues()
+			var maskIsFloat = key.maskIsFloat, sceneIsFloat = key.sceneIsFloat
+			constants.setConstantValue(&maskIsFloat, type: .bool, index: 0)
+			constants.setConstantValue(&sceneIsFloat, type: .bool, index: 1)
+
+			guard let vertexFn = library.makeFunction(name: "outlineFullscreenVertex") else {
+				throw CompositorError.pipelineUnavailable("outlineFullscreenVertex")
+			}
+			let fragmentName: String
+			switch key.mode {
+			case .compositeFromSource: fragmentName = "outlineCompositeFragment"
+			case .alphaBlendedOverlay: fragmentName = "outlineOverlayFragment"
+			case .directAlphaBlendedOverlay: fragmentName = "outlineDirectOverlayFragment"
+			}
+			let fragmentFn: any MTLFunction
+			do {
+				fragmentFn = try library.makeFunction(name: fragmentName, constantValues: constants)
+			} catch {
+				Self.logger.error("Failed to specialize \(fragmentName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+				throw CompositorError.pipelineUnavailable(fragmentName)
+			}
+
+			let desc = MTLRenderPipelineDescriptor()
+			desc.vertexFunction = vertexFn
+			desc.fragmentFunction = fragmentFn
+			desc.colorAttachments[0].pixelFormat = key.colorFormat
+			if key.mode != .compositeFromSource {
+				desc.colorAttachments[0].isBlendingEnabled = true
+				desc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+				desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+				desc.colorAttachments[0].rgbBlendOperation = .add
+				desc.colorAttachments[0].sourceAlphaBlendFactor = .one
+				desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+				desc.colorAttachments[0].alphaBlendOperation = .add
+			}
+			do {
+				let pipeline = try device.makeRenderPipelineState(descriptor: desc)
+				renderPipelines[key] = pipeline
+				return pipeline
+			} catch {
+				Self.logger.error("Failed to build \(fragmentName, privacy: .public) render pipeline: \(error.localizedDescription, privacy: .public)")
+				throw CompositorError.pipelineUnavailable(fragmentName)
+			}
 		}
 	}
 
@@ -422,36 +1339,20 @@ public final class SelectionCompositor: @unchecked Sendable {
 		return nil
 	}
 
-	/// Returns `queue`'s cached edge texture, recreating it only when the size changes.
-	private func edgeTexture(queue: any MTLCommandQueue, w: Int, h: Int) throws -> any MTLTexture {
-		try lock.withLock {
+	func defaultScratch(for queue: any MTLCommandQueue) -> SelectionScratch {
+		lock.withLock {
 			let key = ObjectIdentifier(queue)
-			if let cached = edgeTextures[key], cached.queue === queue,
-				cached.texture.width == w, cached.texture.height == h
-			{
-				return cached.texture
+			if let existing = queueScratches[key], existing.queue === queue {
+				return existing.scratch
 			}
-			let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Uint, width: w, height: h, mipmapped: false)
-			desc.usage = [.shaderRead, .shaderWrite]
-			desc.storageMode = .private
-			guard let texture = device.makeTexture(descriptor: desc) else {
-				Self.logger.error("Failed to allocate a \(w)x\(h) outline texture.")
-				throw CompositorError.textureAllocationFailed
-			}
-			edgeTextures = edgeTextures.filter { $0.value.queue != nil }
-			edgeTextures[key] = EdgeTexture(queue: queue, texture: texture)
-			return texture
+			queueScratches = queueScratches.filter { $0.value.queue != nil }
+			let created = SelectionScratch(device: device)
+			queueScratches[key] = QueueScratch(queue: queue, scratch: created)
+			return created
 		}
 	}
 
-	/// GPUs without `.apple2` support can't write sRGB textures from a shader.
-	/// Following Apple's guidance, an 8-bit sRGB target is written through a
-	/// non-sRGB view, with the composite pass encoding linear→sRGB itself
-	/// (`encodeSRGB`) so the frame doesn't darken. Other formats (RealityKit
-	/// also hands out `rgba16Float` targets) are written directly; creating a
-	/// view of an incompatible format would abort instead of returning nil.
-	/// https://developer.apple.com/documentation/realitykit/checking-the-pixel-format-of-a-postprocess-effect-s-output-texture
-	private func writableTarget(_ target: any MTLTexture) throws -> (texture: any MTLTexture, encodeSRGB: Bool) {
+	func writableTarget(_ target: any MTLTexture) throws -> (texture: any MTLTexture, encodeSRGB: Bool) {
 		if device.supportsFamily(.apple2) { return (target, false) }
 
 		let viewFormat: MTLPixelFormat
@@ -460,8 +1361,6 @@ public final class SelectionCompositor: @unchecked Sendable {
 		case .rgba8Unorm_srgb: viewFormat = .rgba8Unorm
 		default: return (target, false)
 		}
-		// Switching only between sRGB and linear variants of the same layout
-		// doesn't need `.pixelFormatView` usage.
 		guard let view = target.makeTextureView(pixelFormat: viewFormat) else {
 			let first = lock.withLock {
 				defer { loggedSRGBViewFailure = true }
@@ -473,9 +1372,15 @@ public final class SelectionCompositor: @unchecked Sendable {
 		return (view, true)
 	}
 
-	private static func dispatch(_ encoder: any MTLComputeCommandEncoder, w: Int, h: Int) {
+	static func dispatch16x16(_ encoder: any MTLComputeCommandEncoder, w: Int, h: Int, pipeline: any MTLComputePipelineState? = nil) {
 		let tg = MTLSize(width: 16, height: 16, depth: 1)
 		let grid = MTLSize(width: (w + 15) / 16, height: (h + 15) / 16, depth: 1)
+		encoder.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
+	}
+
+	static func dispatch8x16(_ encoder: any MTLComputeCommandEncoder, w: Int, h: Int) {
+		let tg = MTLSize(width: 8, height: 16, depth: 1)
+		let grid = MTLSize(width: (w + 7) / 8, height: (h + 15) / 16, depth: 1)
 		encoder.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
 	}
 }

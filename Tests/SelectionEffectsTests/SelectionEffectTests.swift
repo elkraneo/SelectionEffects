@@ -128,12 +128,12 @@ struct SelectionEffectTests {
 	@Test func gpuStylesAreIndexedLinearAndClamped() {
 		let wide = RenderStyle(kind: .highlight, color: [0, 1, 0, 0.5], width: 1_000, strength: 3, occludedOpacity: -1)
 		let styles = SelectionRenderer.gpuStyles([red, wide])
-		#expect(MemoryLayout<SelectionRenderer.GPUStyle>.stride == 32)
+		#expect(MemoryLayout<SelectionRenderer.GPUStyle>.stride == 64)
 		#expect(styles.count == 3)
 		#expect(styles[0].kind == 0 && styles[0].width == 0)
 		#expect(styles[1].color == SelectionRenderer.linear(fromSRGB: red.color))
 		#expect(styles[2].kind == 1)
-		#expect(styles[2].width == Int32(SelectionRenderer.maxWidth))
+		#expect(styles[2].width == Float(SelectionRenderer.maxWidth))
 		#expect(styles[2].strength == 1)
 		#expect(styles[2].occludedOpacity == 0)
 	}
