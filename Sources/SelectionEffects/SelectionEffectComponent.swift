@@ -284,7 +284,7 @@ extension SelectionEffectComponent {
 			return RenderStyle(
 				kind: .outline,
 				color: Self.srgb(style.color),
-				width: Self.pixelWidth(style.width),
+				width: style.width.isFinite ? min(max(style.width, 0), OutlineSelectionEffectStyle.maxWidth) : 0,
 				strength: 1,
 				occludedOpacity: style.occludedOpacity
 			)
