@@ -141,6 +141,26 @@ On iOS 26+ and macOS 26+, `SelectionCompositor` also encodes natively onto `MTL4
 
 Colors are sRGB-encoded RGBA; widths are in target frame pixels (fractional widths supported), up to 64 pixels. `encode` validates its inputs and throws before encoding anything when one is unusable; copy `source` to `target` yourself if the frame must still be shown. The compositor is safe to use from any thread and can serve several views. It's available on every supported platform, visionOS included (Metal 4 APIs require iOS 26 / macOS 26).
 
+### Performance (Apple Silicon)
+
+Measured on an Apple M1 at `2360×1640` (`.bgra8Unorm`, `colorEncoding: .srgb`, `antialiased: true`, median of 40 GPU runs via `SelectionEffectsBench`):
+
+| Mode | 5 px (`2.5 pt @ 2×`) | 16 px (wide) | Aux RT + Scratch (`5 px`) | Memory Saved |
+| --- | ---: | ---: | ---: | ---: |
+| `0.3.0` `(2R+1)²` brute-force (`1×`) | 9.05 ms (`1.0×`) | 91.30 ms (`1.0×`) | 23.2 MB | — |
+| `0.4.0` `O(R)` tile-skipped (`1×` zero-copy RP) | 2.47 ms (`3.7×`) | 3.10 ms (`29.5×`) | 49.5 MB | — |
+| `0.4.0` `0.5×` mask + `encodeOverlay(into:)` | **0.70 ms (`13.0×`)** | **0.98 ms (`93.2×`)** | **5.0 MB** | **18.2 MB** |
+
+Using `encodeOverlay(into:)` inside your existing render pass eliminates the separate full-screen source RT (`15.3 MB` at `2360×1640`, `57.2 MB` at `5120×2880`). On the `1×` occluded path (`r32Float` ray distance, `5 px`), `0.4.0` drops from `10.08 ms` to `2.92 ms` (`3.5×` faster).
+
+![Apple M1 GPU benchmark comparing 0.3.0 brute-force, 0.4.0 O(R) tile-skipped, and 0.4.0 0.5x mask with encodeOverlay](Docs/benchmark-0.4.0.png)
+
+Even with a `0.5×` mask, `SelectionCompositor` evaluates a `2×2` sub-pixel box-SDF at full target resolution so corners stay smooth and rounded instead of stair-stepping:
+
+![400% zoomed side-by-side comparison of naive 0.5x mask upsampling vs 0.4.0 2x2 sub-pixel box-SDF](Docs/half-res-corners.png)
+
+Reproduce both charts and timings on your own GPU with the `SelectionEffectsBench` executable target (`Benchmarks/SelectionEffectsBench`).
+
 ## Notes
 
 - Call `SelectionEffectComponent.preloadGeometry(of:)` after loading selectable entities. The first read of a mesh is slow (~100 ms for 46k vertices); later frames reuse it.

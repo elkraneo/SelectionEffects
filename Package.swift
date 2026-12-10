@@ -33,5 +33,10 @@ let package = Package(
 			dependencies: ["SelectionEffects"],
 			resources: [.copy("Resources")]
 		),
+		.executableTarget(
+			name: "SelectionEffectsBench",
+			dependencies: ["SelectionEffects"],
+			path: "Benchmarks/SelectionEffectsBench"
+		),
 	]
 )
