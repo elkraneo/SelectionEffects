@@ -9,16 +9,16 @@ using namespace metal;
 // One entry per selection style, indexed by style (index 0 is unused).
 // Matches `SelectionCompositor.GPUStyle` (64 bytes, 16-byte aligned).
 struct SelectionStyle {
-    float4 color;            // linear RGB + blend alpha (outline color, or highlight color for kind == 1)
-    float4 fillColor;        // linear RGB + blend alpha (fill color for kind == 2)
-    float  occludedOpacity;  // alpha multiplier where the selection is hidden
-    float  strength;         // highlight: multiplies fill alpha
-    float  width;            // outline width in target pixels (0 for highlight)
-    uint   kind;             // 0 = outline, 1 = highlight, 2 = outlineAndHighlight
-    uint   antialiased;      // 0 = crisp step (dist <= width), 1 = smooth 1px AA falloff
-    uint   _pad0;
-    uint   _pad1;
-    uint   _pad2;
+    float4 color;              // linear RGB + blend alpha (outline color, or highlight color for kind == 1)
+    float4 fillColor;          // linear RGB + blend alpha (fill color for kind == 2)
+    float  occludedOpacity;    // alpha multiplier where the selection is hidden
+    float  strength;           // highlight: multiplies fill alpha
+    float  width;              // outline width in target pixels (0 for highlight)
+    uint   kind;               // 0 = outline, 1 = highlight, 2 = outlineAndHighlight
+    uint   antialiased;        // 0 = crisp step (dist <= width), 1 = smooth 1px AA falloff
+    float  dashLength;         // visible outline dash length in target pixels (0 = solid)
+    float  occludedDashLength; // occluded outline dash length in target pixels (0 = solid / falls back to dashLength)
+    float  dashPhase;          // animated dash phase offset in target pixels
 };
 
 // Matches `SelectionCompositor.DilateParams` (48 bytes).
@@ -34,7 +34,7 @@ struct DilateParams {
     float  epsilon;          // tolerance when comparing the two depths
 };
 
-// Matches `SelectionCompositor.CompositeParams` (48 bytes).
+// Matches `SelectionCompositor.CompositeParams` (64 bytes).
 struct CompositeParams {
     uint2  targetSize;
     uint2  maskSize;
@@ -46,6 +46,10 @@ struct CompositeParams {
     float  epsilon;
     int    directRadiusX;    // search radius X for single-pass direct overlay
     int    directRadiusY;    // search radius Y for single-pass direct overlay
+    uint   hasObjectIDs;     // 1 if objectIDTex is bound for per-object boundary seams
+    uint   _pad0;
+    uint   _pad1;
+    uint   _pad2;
 };
 
 constant uint kEdgeOccludedBit = 0x8000u;
@@ -608,6 +612,58 @@ static inline float3 decodeSRGB(float3 c) {
     return copysign(lin, c);
 }
 
+// Screen-space diagonal dash factor in 0...1 (0 = gap, 1 = dash).
+// When occluded, prefers `occludedDashLength` if > 0, otherwise falls back to `dashLength`.
+static inline float dashFactor(uint2 pix, thread const SelectionStyle& s, bool hidden) {
+    const float dLen = hidden
+        ? (s.occludedDashLength > 0.0f ? s.occludedDashLength : s.dashLength)
+        : s.dashLength;
+    if (dLen <= 0.0f) return 1.0f;
+    const float period = dLen * 2.0f;
+    const float coord = float(pix.x) + float(pix.y) + s.dashPhase;
+    const float phase = coord - floor(coord / period) * period;
+    if (s.antialiased != 0u && dLen >= 2.0f) {
+        const float edgeIn = smoothstep(0.0f, 1.0f, phase);
+        const float edgeOut = 1.0f - smoothstep(dLen - 1.0f, dLen, phase);
+        return edgeIn * edgeOut;
+    }
+    return phase < dLen ? 1.0f : 0.0f;
+}
+
+// True when `p` sits on an interior boundary between two distinct non-zero object IDs.
+static inline bool isObjectSeamFullRes(uint2 p, int2 maxM, texture2d<uint, access::read> objectIDTex) {
+    const uint myID = objectIDTex.read(p).r;
+    if (myID == 0u) return false;
+    const int2 ip = int2(p);
+    const int2 n0 = clamp(ip + int2(-1,  0), int2(0), maxM);
+    const int2 n1 = clamp(ip + int2( 1,  0), int2(0), maxM);
+    const int2 n2 = clamp(ip + int2( 0, -1), int2(0), maxM);
+    const int2 n3 = clamp(ip + int2( 0,  1), int2(0), maxM);
+    const uint id0 = objectIDTex.read(uint2(n0)).r;
+    const uint id1 = objectIDTex.read(uint2(n1)).r;
+    const uint id2 = objectIDTex.read(uint2(n2)).r;
+    const uint id3 = objectIDTex.read(uint2(n3)).r;
+    return (id0 != 0u && id0 != myID) ||
+           (id1 != 0u && id1 != myID) ||
+           (id2 != 0u && id2 != myID) ||
+           (id3 != 0u && id3 != myID);
+}
+
+// True when the 2x2 bilinear cell around `mCoord` straddles two distinct non-zero object IDs.
+static inline bool isObjectSeamHalfRes(int2 c, float2 mCoord, int2 maxM, texture2d<uint, access::read> objectIDTex) {
+    const uint myID = objectIDTex.read(uint2(c)).r;
+    if (myID == 0u) return false;
+    const int2 f0 = int2(floor(mCoord));
+    for (int oy = 0; oy <= 1; ++oy) {
+        for (int ox = 0; ox <= 1; ++ox) {
+            const int2 q = clamp(f0 + int2(ox, oy), int2(0), maxM);
+            const uint nID = objectIDTex.read(uint2(q)).r;
+            if (nID != 0u && nID != myID) return true;
+        }
+    }
+    return false;
+}
+
 // Evaluates the overlay color (linear RGB + coverage alpha) at target pixel `pix`.
 // Returns alpha == 0 when no outline or highlight affects `pix`.
 template <typename MaskDepth, typename SceneDepth>
@@ -615,6 +671,7 @@ static float4 evaluateOverlay(
     uint2 pix,
     texture2d<uint, access::read> edgeTex,
     texture2d<uint, access::read> maskTex,
+    texture2d<uint, access::read> objectIDTex,
     MaskDepth maskDepth,
     SceneDepth sceneDepth,
     constant SelectionStyle* styles,
@@ -627,6 +684,18 @@ static float4 evaluateOverlay(
         const uint fillStyle = rawFill < params.styleCount ? rawFill : 0u;
         if (fillStyle != 0u) {
             const SelectionStyle s = styles[fillStyle];
+            if (params.hasObjectIDs != 0u && s.kind != 1u && s.width > 0.0f) {
+                const int2 maxM = int2(params.maskSize) - 1;
+                if (isObjectSeamFullRes(pix, maxM, objectIDTex)) {
+                    const bool hidden = isOccluded(pix, maskTex, maskDepth, sceneDepth,
+                                                   params.useSceneDepth, params.reversedZ, params.epsilon);
+                    const float dash = dashFactor(pix, s, hidden);
+                    const float alpha = saturate(s.color.a * dash * (hidden ? s.occludedOpacity : 1.0f));
+                    if (alpha > 0.0f) {
+                        return float4(s.color.rgb, alpha);
+                    }
+                }
+            }
             if (s.kind == 1u || s.kind == 2u) {
                 const bool hidden = isOccluded(pix, maskTex, maskDepth, sceneDepth,
                                                params.useSceneDepth, params.reversedZ, params.epsilon);
@@ -652,7 +721,8 @@ static float4 evaluateOverlay(
             cov = saturate(s.width + 0.5f - dist);
         }
         const bool hidden = (edgeVal.y & kEdgeOccludedBit) != 0u;
-        const float alpha = saturate(s.color.a * cov * (hidden ? s.occludedOpacity : 1.0f));
+        const float dash = dashFactor(pix, s, hidden);
+        const float alpha = saturate(s.color.a * cov * dash * (hidden ? s.occludedOpacity : 1.0f));
         return float4(s.color.rgb, alpha);
     }
 
@@ -666,6 +736,17 @@ static float4 evaluateOverlay(
     const uint fillStyle = rawFill < params.styleCount ? rawFill : 0u;
     if (fillStyle != 0u) {
         const SelectionStyle s = styles[fillStyle];
+        if (params.hasObjectIDs != 0u && s.kind != 1u && s.width > 0.0f) {
+            if (isObjectSeamHalfRes(c, mCoord, maxM, objectIDTex)) {
+                const bool hidden = isOccluded(uint2(c), maskTex, maskDepth, sceneDepth,
+                                               params.useSceneDepth, params.reversedZ, params.epsilon);
+                const float dash = dashFactor(pix, s, hidden);
+                const float alpha = saturate(s.color.a * dash * (hidden ? s.occludedOpacity : 1.0f));
+                if (alpha > 0.0f) {
+                    return float4(s.color.rgb, alpha);
+                }
+            }
+        }
         if (s.kind == 1u || s.kind == 2u) {
             const bool hidden = isOccluded(uint2(c), maskTex, maskDepth, sceneDepth,
                                            params.useSceneDepth, params.reversedZ, params.epsilon);
@@ -741,16 +822,17 @@ static float4 evaluateOverlay(
 
     const SelectionStyle s = styles[bestStyle];
     const float cov = (s.antialiased != 0u) ? saturate(s.width + 0.5f - bestDist) : 1.0f;
-    const float alpha = saturate(s.color.a * cov * (bestHidden ? s.occludedOpacity : 1.0f));
+    const float dash = dashFactor(pix, s, bestHidden);
+    const float alpha = saturate(s.color.a * cov * dash * (bestHidden ? s.occludedOpacity : 1.0f));
     return float4(s.color.rgb, alpha);
 }
 
 #define EVALUATE_OVERLAY(pix) ( \
     kMaskDepthIsFloat \
-        ? (kSceneDepthIsFloat ? evaluateOverlay(pix, edgeTex, maskTex, maskDepthF, sceneDepthF, styles, params) \
-                              : evaluateOverlay(pix, edgeTex, maskTex, maskDepthF, sceneDepthD, styles, params)) \
-        : (kSceneDepthIsFloat ? evaluateOverlay(pix, edgeTex, maskTex, maskDepthD, sceneDepthF, styles, params) \
-                              : evaluateOverlay(pix, edgeTex, maskTex, maskDepthD, sceneDepthD, styles, params)))
+        ? (kSceneDepthIsFloat ? evaluateOverlay(pix, edgeTex, maskTex, objectIDTex, maskDepthF, sceneDepthF, styles, params) \
+                              : evaluateOverlay(pix, edgeTex, maskTex, objectIDTex, maskDepthF, sceneDepthD, styles, params)) \
+        : (kSceneDepthIsFloat ? evaluateOverlay(pix, edgeTex, maskTex, objectIDTex, maskDepthD, sceneDepthF, styles, params) \
+                              : evaluateOverlay(pix, edgeTex, maskTex, objectIDTex, maskDepthD, sceneDepthD, styles, params)))
 
 static inline float4 blendCompositeColor(float4 sourceColor, float4 overlay, uint colorMode) {
     float4 color = sourceColor;
@@ -777,6 +859,7 @@ kernel void outlineComposite(
     depth2d<float, access::read>    sceneDepthD  [[texture(5), function_constant(kSceneDepthIsDepth)]],
     texture2d<float, access::read>  maskDepthF   [[texture(6), function_constant(kMaskDepthIsFloat)]],
     texture2d<float, access::read>  sceneDepthF  [[texture(7), function_constant(kSceneDepthIsFloat)]],
+    texture2d<uint, access::read>   objectIDTex  [[texture(8)]],
     constant SelectionStyle*        styles       [[buffer(0)]],
     constant CompositeParams&       params       [[buffer(1)]],
     uint2 gid                                    [[thread_position_in_grid]]
@@ -812,6 +895,7 @@ fragment float4 outlineCompositeFragment(
     depth2d<float, access::read>    sceneDepthD [[texture(5), function_constant(kSceneDepthIsDepth)]],
     texture2d<float, access::read>  maskDepthF  [[texture(6), function_constant(kMaskDepthIsFloat)]],
     texture2d<float, access::read>  sceneDepthF [[texture(7), function_constant(kSceneDepthIsFloat)]],
+    texture2d<uint, access::read>   objectIDTex [[texture(8)]],
     constant SelectionStyle*        styles      [[buffer(0)]],
     constant CompositeParams&       params      [[buffer(1)]]
 ) {
@@ -832,6 +916,7 @@ fragment float4 outlineOverlayFragment(
     depth2d<float, access::read>    sceneDepthD [[texture(5), function_constant(kSceneDepthIsDepth)]],
     texture2d<float, access::read>  maskDepthF  [[texture(6), function_constant(kMaskDepthIsFloat)]],
     texture2d<float, access::read>  sceneDepthF [[texture(7), function_constant(kSceneDepthIsFloat)]],
+    texture2d<uint, access::read>   objectIDTex [[texture(8)]],
     constant SelectionStyle*        styles      [[buffer(0)]],
     constant CompositeParams&       params      [[buffer(1)]]
 ) {
@@ -853,6 +938,7 @@ template <typename MaskDepth, typename SceneDepth>
 static float4 evaluateDirectOverlay(
     uint2 pix,
     texture2d<uint, access::read> maskTex,
+    texture2d<uint, access::read> objectIDTex,
     MaskDepth maskDepth,
     SceneDepth sceneDepth,
     constant SelectionStyle* styles,
@@ -870,6 +956,20 @@ static float4 evaluateDirectOverlay(
     const uint fillStyle = rawFill < params.styleCount ? rawFill : 0u;
     if (fillStyle != 0u) {
         const SelectionStyle s = styles[fillStyle];
+        if (params.hasObjectIDs != 0u && s.kind != 1u && s.width > 0.0f) {
+            const bool isSeam = isFullRes
+                ? isObjectSeamFullRes(pix, maxM, objectIDTex)
+                : isObjectSeamHalfRes(c, mCoord, maxM, objectIDTex);
+            if (isSeam) {
+                const bool hidden = isOccluded(uint2(c), maskTex, maskDepth, sceneDepth,
+                                               params.useSceneDepth, params.reversedZ, params.epsilon);
+                const float dash = dashFactor(pix, s, hidden);
+                const float alpha = saturate(s.color.a * dash * (hidden ? s.occludedOpacity : 1.0f));
+                if (alpha > 0.0f) {
+                    return float4(s.color.rgb, alpha);
+                }
+            }
+        }
         if (s.kind == 1u || s.kind == 2u) {
             const bool hidden = isOccluded(uint2(c), maskTex, maskDepth, sceneDepth,
                                            params.useSceneDepth, params.reversedZ, params.epsilon);
@@ -919,7 +1019,8 @@ static float4 evaluateDirectOverlay(
     const float cov = (s.antialiased != 0u) ? saturate(s.width + 0.5f - bestDist) : 1.0f;
     const bool hidden = isOccluded(uint2(bestSeed), maskTex, maskDepth, sceneDepth,
                                    params.useSceneDepth, params.reversedZ, params.epsilon);
-    const float alpha = saturate(s.color.a * cov * (hidden ? s.occludedOpacity : 1.0f));
+    const float dash = dashFactor(pix, s, hidden);
+    const float alpha = saturate(s.color.a * cov * dash * (hidden ? s.occludedOpacity : 1.0f));
     return float4(s.color.rgb, alpha);
 }
 
@@ -930,16 +1031,17 @@ fragment float4 outlineDirectOverlayFragment(
     depth2d<float, access::read>    sceneDepthD [[texture(5), function_constant(kSceneDepthIsDepth)]],
     texture2d<float, access::read>  maskDepthF  [[texture(6), function_constant(kMaskDepthIsFloat)]],
     texture2d<float, access::read>  sceneDepthF [[texture(7), function_constant(kSceneDepthIsFloat)]],
+    texture2d<uint, access::read>   objectIDTex [[texture(8)]],
     constant SelectionStyle*        styles      [[buffer(0)]],
     constant CompositeParams&       params      [[buffer(1)]]
 ) {
     const uint2 maxPix = max(uint2(1u), params.targetSize) - 1u;
     const uint2 pix = min(uint2(in.position.xy), maxPix);
     float4 overlay = kMaskDepthIsFloat
-        ? (kSceneDepthIsFloat ? evaluateDirectOverlay(pix, maskTex, maskDepthF, sceneDepthF, styles, params)
-                              : evaluateDirectOverlay(pix, maskTex, maskDepthF, sceneDepthD, styles, params))
-        : (kSceneDepthIsFloat ? evaluateDirectOverlay(pix, maskTex, maskDepthD, sceneDepthF, styles, params)
-                              : evaluateDirectOverlay(pix, maskTex, maskDepthD, sceneDepthD, styles, params));
+        ? (kSceneDepthIsFloat ? evaluateDirectOverlay(pix, maskTex, objectIDTex, maskDepthF, sceneDepthF, styles, params)
+                              : evaluateDirectOverlay(pix, maskTex, objectIDTex, maskDepthF, sceneDepthD, styles, params))
+        : (kSceneDepthIsFloat ? evaluateDirectOverlay(pix, maskTex, objectIDTex, maskDepthD, sceneDepthF, styles, params)
+                              : evaluateDirectOverlay(pix, maskTex, objectIDTex, maskDepthD, sceneDepthD, styles, params));
     if (overlay.a <= 0.0f) {
         discard_fragment();
     }

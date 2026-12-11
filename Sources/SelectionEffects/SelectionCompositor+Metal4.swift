@@ -34,7 +34,7 @@ private final class Metal4FrameStorage: @unchecked Sendable {
 	init(device: any MTLDevice) throws {
 		let desc = MTL4ArgumentTableDescriptor()
 		desc.maxBufferBindCount = 2
-		desc.maxTextureBindCount = 8
+		desc.maxTextureBindCount = 9
 		desc.initializeBindings = true
 		desc.label = "SelectionEffects Metal 4"
 		self.dilateTable = try device.makeArgumentTable(descriptor: desc)
@@ -116,6 +116,7 @@ extension SelectionCompositor {
 		mask: any MTLTexture,
 		maskDepth: (any MTLTexture)? = nil,
 		sceneDepth: (any MTLTexture)? = nil,
+		objectIDs: (any MTLTexture)? = nil,
 		styles: [Style],
 		depth: DepthComparison = .standard,
 		colorEncoding: ColorEncoding = .automatic
@@ -128,6 +129,7 @@ extension SelectionCompositor {
 			mask: mask,
 			maskDepth: maskDepth,
 			sceneDepth: sceneDepth,
+			objectIDs: objectIDs,
 			styles: styles,
 			depth: depth,
 			colorEncoding: colorEncoding,
@@ -143,6 +145,7 @@ extension SelectionCompositor {
 		mask: any MTLTexture,
 		maskDepth: (any MTLTexture)?,
 		sceneDepth: (any MTLTexture)?,
+		objectIDs: (any MTLTexture)?,
 		styles: [Style],
 		depth: DepthComparison,
 		colorEncoding: ColorEncoding,
@@ -156,7 +159,8 @@ extension SelectionCompositor {
 			target: target,
 			mask: mask,
 			maskDepth: maskDepth,
-			sceneDepth: sceneDepth
+			sceneDepth: sceneDepth,
+			objectIDs: objectIDs
 		)
 
 		let output = try writableTarget(target)
@@ -168,6 +172,7 @@ extension SelectionCompositor {
 			maskDepth: validated.maskDepth,
 			sceneDepth: validated.sceneDepth,
 			useDepth: validated.useDepth,
+			hasObjectIDs: validated.hasObjectIDs,
 			depthKinds: validated.depthKinds,
 			styles: styles,
 			depth: depth,
@@ -188,6 +193,7 @@ extension SelectionCompositor {
 			mask: mask,
 			maskDepth: validated.maskDepth,
 			sceneDepth: validated.sceneDepth,
+			objectIDs: validated.objectIDs,
 			source: source,
 			target: target
 		)
@@ -221,6 +227,7 @@ extension SelectionCompositor {
 		compTable.setTexture(mask.gpuResourceID, index: 3)
 		compTable.setTexture(validated.maskDepth.gpuResourceID, index: validated.depthKinds.maskIsFloat ? 6 : 4)
 		compTable.setTexture(validated.sceneDepth.gpuResourceID, index: validated.depthKinds.sceneIsFloat ? 7 : 5)
+		compTable.setTexture(validated.objectIDs.gpuResourceID, index: 8)
 		compTable.setAddress(baseAddress, index: 0)
 		compTable.setAddress(baseAddress + UInt64(plan.compositeParamsOffset), index: 1)
 
@@ -242,6 +249,7 @@ extension SelectionCompositor {
 		mask: any MTLTexture,
 		maskDepth: (any MTLTexture)? = nil,
 		sceneDepth: (any MTLTexture)? = nil,
+		objectIDs: (any MTLTexture)? = nil,
 		styles: [Style],
 		depth: DepthComparison = .standard,
 		colorEncoding: ColorEncoding = .automatic
@@ -257,6 +265,7 @@ extension SelectionCompositor {
 			mask: mask,
 			maskDepth: maskDepth,
 			sceneDepth: sceneDepth,
+			objectIDs: objectIDs,
 			styles: styles,
 			depth: depth,
 			colorEncoding: colorEncoding,
@@ -280,6 +289,7 @@ extension SelectionCompositor {
 		mask: any MTLTexture,
 		maskDepth: (any MTLTexture)? = nil,
 		sceneDepth: (any MTLTexture)? = nil,
+		objectIDs: (any MTLTexture)? = nil,
 		styles: [Style],
 		depth: DepthComparison = .standard,
 		colorEncoding: ColorEncoding = .automatic
@@ -292,6 +302,7 @@ extension SelectionCompositor {
 			mask: mask,
 			maskDepth: maskDepth,
 			sceneDepth: sceneDepth,
+			objectIDs: objectIDs,
 			styles: styles,
 			depth: depth,
 			colorEncoding: colorEncoding,
@@ -307,6 +318,7 @@ extension SelectionCompositor {
 		mask: any MTLTexture,
 		maskDepth: (any MTLTexture)?,
 		sceneDepth: (any MTLTexture)?,
+		objectIDs: (any MTLTexture)?,
 		styles: [Style],
 		depth: DepthComparison,
 		colorEncoding: ColorEncoding,
@@ -324,7 +336,8 @@ extension SelectionCompositor {
 			target: nil,
 			mask: mask,
 			maskDepth: maskDepth,
-			sceneDepth: sceneDepth
+			sceneDepth: sceneDepth,
+			objectIDs: objectIDs
 		)
 
 		let plan = try preparePlan(
@@ -335,6 +348,7 @@ extension SelectionCompositor {
 			maskDepth: validated.maskDepth,
 			sceneDepth: validated.sceneDepth,
 			useDepth: validated.useDepth,
+			hasObjectIDs: validated.hasObjectIDs,
 			depthKinds: validated.depthKinds,
 			styles: styles,
 			depth: depth,
@@ -360,6 +374,7 @@ extension SelectionCompositor {
 			mask: mask,
 			maskDepth: validated.maskDepth,
 			sceneDepth: validated.sceneDepth,
+			objectIDs: validated.objectIDs,
 			source: source,
 			target: targetTexture
 		)
@@ -393,6 +408,7 @@ extension SelectionCompositor {
 		compTable.setTexture(mask.gpuResourceID, index: 3)
 		compTable.setTexture(validated.maskDepth.gpuResourceID, index: validated.depthKinds.maskIsFloat ? 6 : 4)
 		compTable.setTexture(validated.sceneDepth.gpuResourceID, index: validated.depthKinds.sceneIsFloat ? 7 : 5)
+		compTable.setTexture(validated.objectIDs.gpuResourceID, index: 8)
 		compTable.setAddress(baseAddress, index: 0)
 		compTable.setAddress(baseAddress + UInt64(plan.compositeParamsOffset), index: 1)
 
@@ -418,6 +434,7 @@ extension SelectionCompositor {
 		mask: any MTLTexture,
 		maskDepth: (any MTLTexture)? = nil,
 		sceneDepth: (any MTLTexture)? = nil,
+		objectIDs: (any MTLTexture)? = nil,
 		styles: [Style],
 		depth: DepthComparison = .standard,
 		colorEncoding: ColorEncoding = .automatic
@@ -433,6 +450,7 @@ extension SelectionCompositor {
 			mask: mask,
 			maskDepth: maskDepth,
 			sceneDepth: sceneDepth,
+			objectIDs: objectIDs,
 			styles: styles,
 			depth: depth,
 			colorEncoding: colorEncoding,
@@ -453,6 +471,7 @@ extension SelectionCompositor {
 		mask: any MTLTexture,
 		maskDepth: (any MTLTexture)? = nil,
 		sceneDepth: (any MTLTexture)? = nil,
+		objectIDs: (any MTLTexture)? = nil,
 		styles: [Style],
 		depth: DepthComparison = .standard,
 		colorAttachmentFormat: MTLPixelFormat = .bgra8Unorm,
@@ -466,7 +485,8 @@ extension SelectionCompositor {
 			target: nil,
 			mask: mask,
 			maskDepth: maskDepth,
-			sceneDepth: sceneDepth
+			sceneDepth: sceneDepth,
+			objectIDs: objectIDs
 		)
 
 		let plan = try preparePlan(
@@ -477,6 +497,7 @@ extension SelectionCompositor {
 			maskDepth: validated.maskDepth,
 			sceneDepth: validated.sceneDepth,
 			useDepth: validated.useDepth,
+			hasObjectIDs: validated.hasObjectIDs,
 			depthKinds: validated.depthKinds,
 			styles: styles,
 			depth: depth,
@@ -494,6 +515,7 @@ extension SelectionCompositor {
 			mask: mask,
 			maskDepth: validated.maskDepth,
 			sceneDepth: validated.sceneDepth,
+			objectIDs: validated.objectIDs,
 			source: nil,
 			target: nil
 		)
@@ -523,6 +545,7 @@ extension SelectionCompositor {
 			targetWidth: targetSize.width,
 			targetHeight: targetSize.height,
 			mask: mask,
+			objectIDs: validated.objectIDs,
 			maskDepth: validated.maskDepth,
 			sceneDepth: validated.sceneDepth,
 			depthKinds: validated.depthKinds,
@@ -561,6 +584,7 @@ extension SelectionCompositor {
 		compTable.setTexture(overlay.mask.gpuResourceID, index: 3)
 		compTable.setTexture(overlay.maskDepth.gpuResourceID, index: overlay.depthKinds.maskIsFloat ? 6 : 4)
 		compTable.setTexture(overlay.sceneDepth.gpuResourceID, index: overlay.depthKinds.sceneIsFloat ? 7 : 5)
+		compTable.setTexture(overlay.objectIDs.gpuResourceID, index: 8)
 		compTable.setAddress(baseAddress, index: 0)
 		compTable.setAddress(baseAddress + UInt64(overlay.compositeParamsOffset), index: 1)
 
@@ -579,6 +603,7 @@ extension SelectionCompositor {
 		mask: any MTLTexture,
 		maskDepth: (any MTLTexture)? = nil,
 		sceneDepth: (any MTLTexture)? = nil,
+		objectIDs: (any MTLTexture)? = nil,
 		styles: [Style],
 		depth: DepthComparison = .standard,
 		colorAttachmentFormat: MTLPixelFormat,
@@ -592,7 +617,8 @@ extension SelectionCompositor {
 			target: nil,
 			mask: mask,
 			maskDepth: maskDepth,
-			sceneDepth: sceneDepth
+			sceneDepth: sceneDepth,
+			objectIDs: objectIDs
 		)
 
 		let plan = try preparePlan(
@@ -603,6 +629,7 @@ extension SelectionCompositor {
 			maskDepth: validated.maskDepth,
 			sceneDepth: validated.sceneDepth,
 			useDepth: validated.useDepth,
+			hasObjectIDs: validated.hasObjectIDs,
 			depthKinds: validated.depthKinds,
 			styles: styles,
 			depth: depth,
@@ -627,6 +654,7 @@ extension SelectionCompositor {
 			mask: mask,
 			maskDepth: validated.maskDepth,
 			sceneDepth: validated.sceneDepth,
+			objectIDs: validated.objectIDs,
 			source: nil,
 			target: nil
 		)
@@ -638,6 +666,7 @@ extension SelectionCompositor {
 		compTable.setTexture(mask.gpuResourceID, index: 3)
 		compTable.setTexture(validated.maskDepth.gpuResourceID, index: validated.depthKinds.maskIsFloat ? 6 : 4)
 		compTable.setTexture(validated.sceneDepth.gpuResourceID, index: validated.depthKinds.sceneIsFloat ? 7 : 5)
+		compTable.setTexture(validated.objectIDs.gpuResourceID, index: 8)
 		compTable.setAddress(baseAddress, index: 0)
 		compTable.setAddress(baseAddress + UInt64(plan.compositeParamsOffset), index: 1)
 
@@ -654,6 +683,7 @@ extension SelectionCompositor {
 		mask: any MTLTexture,
 		maskDepth: any MTLTexture,
 		sceneDepth: any MTLTexture,
+		objectIDs: any MTLTexture,
 		source: (any MTLTexture)?,
 		target: (any MTLTexture)?
 	) throws {
@@ -662,6 +692,7 @@ extension SelectionCompositor {
 		if sceneDepth !== maskDepth {
 			try context.useAllocation(sceneDepth)
 		}
+		try context.useAllocation(objectIDs)
 		if let source { try context.useAllocation(source) }
 		if let target { try context.useAllocation(target) }
 		try context.useAllocation(plan.frame.edge)

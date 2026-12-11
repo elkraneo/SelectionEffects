@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0
+
+### Added
+- **Per-object ID boundary seams**: Pass an optional `objectIDs` texture (`.r8Uint`, `.r16Uint`, or `.r32Uint`, matching `mask`'s size) to `SelectionCompositor.encode(...)`, `prepareOverlay(...)`, or `encodeDirectOverlay(...)` (including Metal 4 overloads) to draw crisp interior seams between adjacent selected objects that share the same style. Assign grouped shapes the same ID—or omit `objectIDs`—to keep merged silhouettes with zero extra bandwidth.
+- **Dashed occluded & animated outlines**: Added `dashLength`, `occludedDashLength`, and `dashPhase` to `SelectionCompositor.Style` (all defaulting to `0` for solid outlines). Set `occludedDashLength` to draw solid outlines where visible and screen-space dashed outlines where hidden behind scene geometry, or `dashLength` + `dashPhase` for animated marching-ants contours—with zero extra GPU passes.
+- **Apple Silicon benchmark & visual capture harness**: Added the `SelectionEffectsBench` executable target (`Benchmarks/SelectionEffectsBench`) to measure real Metal GPU timings (`gpuStartTime`/`gpuEndTime`), `MTLTexture.allocatedSize` memory savings, dark-mode comparison charts, and 400%-zoomed half-res corner PNGs.
+
+### Changed
+- **Wide-gamut & EDR color preservation**: `SelectionCompositor.srgbComponents(of:)` now converts through `CGColorSpace.extendedSRGB` (falling back to `.sRGB`), preserving Display P3 and extended-range (`> 1.0`) values for `rgba16Float` / EDR targets.
+
 ## 0.4.0
 
 ### Added

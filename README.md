@@ -5,7 +5,7 @@ Selection effects for RealityKit entities, shaped like RealityKit's `HoverEffect
 ## Install
 
 ```swift
-.package(url: "https://github.com/elkraneo/SelectionEffects.git", from: "0.4.0")
+.package(url: "https://github.com/elkraneo/SelectionEffects.git", from: "0.5.0")
 ```
 
 | | `RealityView` (SwiftUI) | `ARView` (UIKit / AppKit) |
@@ -111,6 +111,7 @@ The outline and highlight passes don't depend on RealityKit. `SelectionComposito
 - `mask`: an `r8Uint` (up to 255 styles) or `r16Uint` (up to 4095 styles) texture at full resolution or lower resolution (such as half-res `0.5×`), holding each selected texel's 1-based index into `styles` (0 elsewhere).
 - `maskDepth` (optional): the nearest selected surface's depth at each masked texel (matching `mask`'s size).
 - `sceneDepth` (optional): the depth of the whole frame; it can have a different size from the mask.
+- `objectIDs` (optional): an `r8Uint`, `r16Uint`, or `r32Uint` texture matching `mask`'s size; draws crisp interior seams wherever two distinct non-zero object IDs meet (omit, or share an ID, to keep merged silhouettes).
 
 Depths can be depth textures (`depth32Float`) or float color textures (`r32Float`, `r16Float`), such as a ray marcher's hit distances; `DepthComparison` says how they compare (`.standard`, `.reversed`, `.distance()`). With both depths, hidden parts are drawn at the style's `occludedOpacity`; without them, everything is drawn as visible.
 
@@ -119,27 +120,39 @@ let compositor = try SelectionCompositor(device: device)
 let scratch = SelectionScratch(device: device)
 let accent = SelectionCompositor.srgbComponents(of: NSColor.controlAccentColor.cgColor) ?? [0, 0.48, 1, 1]
 
-// Compute path, or pass `renderPassDescriptor:` directly into a CAMetalDrawable,
-// or `prepareOverlay(...)` + `encodeOverlay(...)` inside an active render pass.
-try compositor.encode(
+// Recommended fast path: prepare dilation from a 0.5× mask, then draw
+// inside your existing render pass with zero extra full-screen RT.
+let overlay = try compositor.prepareOverlay(
     commandBuffer: commandBuffer,
-    source: frame,              // your rendered frame
-    target: drawable.texture,   // same size, shader-writable, not `frame`
-    mask: selectionMask,        // full-res or half-res
+    targetSize: (drawable.texture.width, drawable.texture.height),
+    mask: selectionMask,        // full-res or half-res (.r8Uint / .r16Uint)
     maskDepth: selectionDistance,
     sceneDepth: sceneDistance,
+    objectIDs: selectionIDs,    // optional: crisp interior seams between distinct IDs
     styles: [
-        .outline(color: accent, points: 2.5, displayScale: 2.0, occludedOpacity: 0.3),
+        .outline(color: accent, points: 2.5, displayScale: 2.0, occludedOpacity: 0.35, occludedDashLength: 6),
         .highlight(color: accent, strength: 0.15),
     ],
     depth: .distance(),
+    colorAttachmentFormat: .bgra8Unorm,
+    colorEncoding: .srgb,
     scratch: scratch
 )
+try compositor.encodeOverlay(into: renderEncoder, overlay: overlay, colorAttachmentFormat: .bgra8Unorm)
 ```
 
-On iOS 26+ and macOS 26+, `SelectionCompositor` also encodes natively onto `MTL4CommandBuffer` / `MTL4RenderCommandEncoder` via `Metal4ResourceContext` (or standalone `MTL4CommandBuffer` overloads), and supports zero-copy render passes (`renderPassDescriptor:`), in-pass alpha-blended overlays (`prepareOverlay` + `encodeOverlay`, or single-pass `encodeDirectOverlay`), combined `.outlineAndHighlight` styles, and optional sub-pixel anti-aliasing (`antialiased: true`).
+`SelectionCompositor` supports four encoding paths depending on your renderer's frame graph:
 
-Colors are sRGB-encoded RGBA; widths are in target frame pixels (fractional widths supported), up to 64 pixels. `encode` validates its inputs and throws before encoding anything when one is unusable; copy `source` to `target` yourself if the frame must still be shown. The compositor is safe to use from any thread and can serve several views. It's available on every supported platform, visionOS included (Metal 4 APIs require iOS 26 / macOS 26).
+| Path | Extra Full-Screen RT? | When to Use |
+| --- | :---: | --- |
+| `prepareOverlay` + `encodeOverlay(into:)` | **No** | Fastest path — blends directly inside your existing render pass (Metal 3 & Metal 4). |
+| `encodeDirectOverlay(into:)` | **No** | Single-pass in-pass overlay with no compute pre-pass (ideal for thin `0.5×` masks). |
+| `encode(..., renderPassDescriptor:)` | Yes (`source`) | Zero-copy composite into a `CAMetalDrawable` without `.shaderWrite`. |
+| `encode(..., source:target:)` | Yes (`source` + `target`) | Compute-only post-process pipelines. |
+
+See [Docs/MetalIntegration.md](Docs/MetalIntegration.md) for the complete custom Metal & Metal 4 guide (`Metal4ResourceContext`, `SelectionScratch`, `objectIDs:` seams, dashed/animated outlines, and wide-gamut/EDR `ColorEncoding`).
+
+Colors are extended-sRGB RGBA (`srgbComponents(of:)` preserves Display P3 and EDR values); widths are in target frame pixels (fractional widths supported), up to 64 pixels. `encode` validates its inputs and throws before encoding anything when one is unusable. The compositor is safe to use from any thread and can serve several views. It's available on every supported platform, visionOS included (Metal 4 APIs require iOS 26 / macOS 26).
 
 ### Performance (Apple Silicon)
 
@@ -177,13 +190,13 @@ Reproduce both charts and timings on your own GPU with the `SelectionEffectsBenc
 - A USDKit-generated entity that your code moves out of its stage before the next scan isn't found. (Removing `USDStageComponent` removes the generated entities, so this only happens when you reparent them yourself.)
 - Instanced meshes (`MeshInstancesComponent`) are outlined once, at the entity's transform, not at each instance.
 - Skinned and blend-shape meshes are outlined in their rest pose: the outline doesn't follow skeletal or vertex deformation.
-- All selections share one silhouette mask. Where a selected entity is in front of another selected one, the rear entity's ring isn't drawn inside the front one's silhouette, even with `occludedOpacity: 1`.
+- In the RealityKit path, all selections share one silhouette mask so overlapping selected entities merge their silhouettes. When using `SelectionCompositor` directly, pass `objectIDs:` to draw interior seams between adjacent selected objects.
 - At most 255 distinct styles can be drawn at once with an `r8Uint` mask (4095 with `r16Uint`); extra styles reuse the last slot (a warning is logged in the RealityKit path).
 - Dilation uses tile-skipped threadgroup-cached `O(R)` separable passes (or single-pass `24×24` threadgroup SRAM for small widths) at the mask's resolution; widths are capped at 64 target pixels.
 - Every frame, the system walks each selected entity's hierarchy (to pick up mesh, material and hierarchy changes). Very large or deeply nested selections cost main-thread time in proportion.
 - `.shader` effects are driven in every scene once the system is registered, like hover effects; `removeSelectionEffects()` stops only the post-process. Remove the component to stop a shader effect.
 
-How the API relates to hover effects, Hydra and Reality Composer Pro: [Docs/Precedents.md](Docs/Precedents.md). The outline technique is explained in [RealityKit Outline Selection](https://elkraneo.com/realitykit-outline-selection/). It began as [PostProcessOutline](https://github.com/elkraneo/PostProcessOutline), which remains available as a standalone renderer.
+Custom Metal & Metal 4 integration: [Docs/MetalIntegration.md](Docs/MetalIntegration.md). How the API relates to hover effects, Hydra and Reality Composer Pro: [Docs/Precedents.md](Docs/Precedents.md). The outline technique is explained in [RealityKit Outline Selection](https://elkraneo.com/realitykit-outline-selection/). It began as [PostProcessOutline](https://github.com/elkraneo/PostProcessOutline), which remains available as a standalone renderer.
 
 See [`Examples/`](Examples) for a working app with both views.
 

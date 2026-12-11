@@ -73,6 +73,15 @@ public final class SelectionCompositor: @unchecked Sendable {
 		/// Optional separate fill color (sRGB RGBA) for `.outlineAndHighlight`.
 		/// When `nil`, `color` is used for both ring and fill.
 		public var fillColor: SIMD4<Float>?
+		/// Visible outline dash length in target pixels (`0` = solid).
+		/// Draws alternating `dashLength` dash / `dashLength` gap segments.
+		public var dashLength: Float
+		/// Occluded outline dash length in target pixels (`0` = solid, or inherits
+		/// `dashLength` when set). Useful for drawing solid visible outlines and
+		/// dashed hidden outlines behind scene geometry.
+		public var occludedDashLength: Float
+		/// Animated phase offset in target pixels for dashed outlines.
+		public var dashPhase: Float
 
 		public init(
 			kind: Kind,
@@ -81,7 +90,10 @@ public final class SelectionCompositor: @unchecked Sendable {
 			strength: Float,
 			occludedOpacity: Float,
 			antialiased: Bool = false,
-			fillColor: SIMD4<Float>? = nil
+			fillColor: SIMD4<Float>? = nil,
+			dashLength: Float = 0,
+			occludedDashLength: Float = 0,
+			dashPhase: Float = 0
 		) {
 			self.kind = kind
 			self.color = color
@@ -90,6 +102,9 @@ public final class SelectionCompositor: @unchecked Sendable {
 			self.occludedOpacity = occludedOpacity
 			self.antialiased = antialiased
 			self.fillColor = fillColor
+			self.dashLength = dashLength
+			self.occludedDashLength = occludedDashLength
+			self.dashPhase = dashPhase
 		}
 
 		public init(
@@ -113,7 +128,10 @@ public final class SelectionCompositor: @unchecked Sendable {
 			color: SIMD4<Float>,
 			width: Float = 3,
 			occludedOpacity: Float = 1,
-			antialiased: Bool = false
+			antialiased: Bool = false,
+			dashLength: Float = 0,
+			occludedDashLength: Float = 0,
+			dashPhase: Float = 0
 		) -> Style {
 			Style(
 				kind: .outline,
@@ -121,7 +139,10 @@ public final class SelectionCompositor: @unchecked Sendable {
 				width: width,
 				strength: 1,
 				occludedOpacity: occludedOpacity,
-				antialiased: antialiased
+				antialiased: antialiased,
+				dashLength: dashLength,
+				occludedDashLength: occludedDashLength,
+				dashPhase: dashPhase
 			)
 		}
 
@@ -130,9 +151,20 @@ public final class SelectionCompositor: @unchecked Sendable {
 			color: SIMD4<Float>,
 			width: Int,
 			occludedOpacity: Float = 1,
-			antialiased: Bool = false
+			antialiased: Bool = false,
+			dashLength: Float = 0,
+			occludedDashLength: Float = 0,
+			dashPhase: Float = 0
 		) -> Style {
-			outline(color: color, width: Float(width), occludedOpacity: occludedOpacity, antialiased: antialiased)
+			outline(
+				color: color,
+				width: Float(width),
+				occludedOpacity: occludedOpacity,
+				antialiased: antialiased,
+				dashLength: dashLength,
+				occludedDashLength: occludedDashLength,
+				dashPhase: dashPhase
+			)
 		}
 
 		/// Converts `points` to target frame pixels using `displayScale`
@@ -149,7 +181,10 @@ public final class SelectionCompositor: @unchecked Sendable {
 			points: Float,
 			displayScale: Float,
 			occludedOpacity: Float = 1,
-			antialiased: Bool = true
+			antialiased: Bool = true,
+			dashLength: Float = 0,
+			occludedDashLength: Float = 0,
+			dashPhase: Float = 0
 		) -> Style {
 			Style(
 				kind: .outline,
@@ -157,7 +192,10 @@ public final class SelectionCompositor: @unchecked Sendable {
 				width: pixels(forPoints: points, displayScale: displayScale),
 				strength: 1,
 				occludedOpacity: occludedOpacity,
-				antialiased: antialiased
+				antialiased: antialiased,
+				dashLength: dashLength,
+				occludedDashLength: occludedDashLength,
+				dashPhase: dashPhase
 			)
 		}
 
@@ -179,7 +217,10 @@ public final class SelectionCompositor: @unchecked Sendable {
 			fillColor: SIMD4<Float>? = nil,
 			fillStrength: Float = 0.2,
 			occludedOpacity: Float = 1,
-			antialiased: Bool = true
+			antialiased: Bool = true,
+			dashLength: Float = 0,
+			occludedDashLength: Float = 0,
+			dashPhase: Float = 0
 		) -> Style {
 			Style(
 				kind: .outlineAndHighlight,
@@ -188,7 +229,10 @@ public final class SelectionCompositor: @unchecked Sendable {
 				strength: fillStrength,
 				occludedOpacity: occludedOpacity,
 				antialiased: antialiased,
-				fillColor: fillColor
+				fillColor: fillColor,
+				dashLength: dashLength,
+				occludedDashLength: occludedDashLength,
+				dashPhase: dashPhase
 			)
 		}
 	}
@@ -244,6 +288,7 @@ public final class SelectionCompositor: @unchecked Sendable {
 		let targetWidth: Int
 		let targetHeight: Int
 		let mask: any MTLTexture
+		let objectIDs: any MTLTexture
 		let maskDepth: any MTLTexture
 		let sceneDepth: any MTLTexture
 		let depthKinds: DepthKinds
@@ -293,6 +338,8 @@ public final class SelectionCompositor: @unchecked Sendable {
 	let library: any MTLLibrary
 	// 1×1 float texture bound when no depth is given (never read then).
 	let placeholderDepth: any MTLTexture
+	// 1×1 uint texture bound when no objectIDs texture is given (never read then).
+	let placeholderObjectIDs: any MTLTexture
 
 	struct DepthKinds: Hashable {
 		let maskIsFloat: Bool
@@ -358,6 +405,7 @@ public final class SelectionCompositor: @unchecked Sendable {
 		guard let placeholder = device.makeTexture(descriptor: desc) else { throw CompositorError.textureAllocationFailed }
 		placeholder.label = "SelectionEffects placeholder depth"
 		self.placeholderDepth = placeholder
+		self.placeholderObjectIDs = try Self.makePlaceholderObjectIDs(device: device)
 	}
 
 	/// Creates a compositor using a caller-supplied compiled `MTLLibrary`
@@ -372,6 +420,16 @@ public final class SelectionCompositor: @unchecked Sendable {
 		guard let placeholder = device.makeTexture(descriptor: desc) else { throw CompositorError.textureAllocationFailed }
 		placeholder.label = "SelectionEffects placeholder depth"
 		self.placeholderDepth = placeholder
+		self.placeholderObjectIDs = try Self.makePlaceholderObjectIDs(device: device)
+	}
+
+	private static func makePlaceholderObjectIDs(device: any MTLDevice) throws -> any MTLTexture {
+		let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Uint, width: 1, height: 1, mipmapped: false)
+		desc.usage = .shaderRead
+		desc.storageMode = .private
+		guard let tex = device.makeTexture(descriptor: desc) else { throw CompositorError.textureAllocationFailed }
+		tex.label = "SelectionEffects placeholder objectIDs"
+		return tex
 	}
 
 	/// Builds the compute (and optional render) pipelines for these formats now,
@@ -417,6 +475,7 @@ public final class SelectionCompositor: @unchecked Sendable {
 		mask: any MTLTexture,
 		maskDepth: (any MTLTexture)? = nil,
 		sceneDepth: (any MTLTexture)? = nil,
+		objectIDs: (any MTLTexture)? = nil,
 		styles: [Style],
 		depth: DepthComparison = .standard,
 		colorEncoding: ColorEncoding = .automatic,
@@ -429,7 +488,8 @@ public final class SelectionCompositor: @unchecked Sendable {
 			target: target,
 			mask: mask,
 			maskDepth: maskDepth,
-			sceneDepth: sceneDepth
+			sceneDepth: sceneDepth,
+			objectIDs: objectIDs
 		)
 
 		let scratchPool = scratch ?? defaultScratch(for: commandBuffer.commandQueue)
@@ -443,6 +503,7 @@ public final class SelectionCompositor: @unchecked Sendable {
 			maskDepth: validated.maskDepth,
 			sceneDepth: validated.sceneDepth,
 			useDepth: validated.useDepth,
+			hasObjectIDs: validated.hasObjectIDs,
 			depthKinds: validated.depthKinds,
 			styles: styles,
 			depth: depth,
@@ -478,6 +539,7 @@ public final class SelectionCompositor: @unchecked Sendable {
 		composite.setTexture(mask, index: 3)
 		composite.setTexture(validated.maskDepth, index: validated.depthKinds.maskIsFloat ? 6 : 4)
 		composite.setTexture(validated.sceneDepth, index: validated.depthKinds.sceneIsFloat ? 7 : 5)
+		composite.setTexture(validated.objectIDs, index: 8)
 		composite.setBuffer(plan.frame.parameters, offset: 0, index: 0)
 		composite.setBuffer(plan.frame.parameters, offset: plan.compositeParamsOffset, index: 1)
 		Self.dispatch16x16(composite, w: target.width, h: target.height, pipeline: pipelines.composite)
@@ -500,6 +562,7 @@ public final class SelectionCompositor: @unchecked Sendable {
 		mask: any MTLTexture,
 		maskDepth: (any MTLTexture)? = nil,
 		sceneDepth: (any MTLTexture)? = nil,
+		objectIDs: (any MTLTexture)? = nil,
 		styles: [Style],
 		depth: DepthComparison = .standard,
 		colorEncoding: ColorEncoding = .automatic,
@@ -516,7 +579,8 @@ public final class SelectionCompositor: @unchecked Sendable {
 			target: nil,
 			mask: mask,
 			maskDepth: maskDepth,
-			sceneDepth: sceneDepth
+			sceneDepth: sceneDepth,
+			objectIDs: objectIDs
 		)
 
 		let scratchPool = scratch ?? defaultScratch(for: commandBuffer.commandQueue)
@@ -528,6 +592,7 @@ public final class SelectionCompositor: @unchecked Sendable {
 			maskDepth: validated.maskDepth,
 			sceneDepth: validated.sceneDepth,
 			useDepth: validated.useDepth,
+			hasObjectIDs: validated.hasObjectIDs,
 			depthKinds: validated.depthKinds,
 			styles: styles,
 			depth: depth,
@@ -568,6 +633,7 @@ public final class SelectionCompositor: @unchecked Sendable {
 		encoder.setFragmentTexture(mask, index: 3)
 		encoder.setFragmentTexture(validated.maskDepth, index: validated.depthKinds.maskIsFloat ? 6 : 4)
 		encoder.setFragmentTexture(validated.sceneDepth, index: validated.depthKinds.sceneIsFloat ? 7 : 5)
+		encoder.setFragmentTexture(validated.objectIDs, index: 8)
 		encoder.setFragmentBuffer(plan.frame.parameters, offset: 0, index: 0)
 		encoder.setFragmentBuffer(plan.frame.parameters, offset: plan.compositeParamsOffset, index: 1)
 		encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -587,6 +653,7 @@ public final class SelectionCompositor: @unchecked Sendable {
 		mask: any MTLTexture,
 		maskDepth: (any MTLTexture)? = nil,
 		sceneDepth: (any MTLTexture)? = nil,
+		objectIDs: (any MTLTexture)? = nil,
 		styles: [Style],
 		depth: DepthComparison = .standard,
 		colorAttachmentFormat: MTLPixelFormat = .bgra8Unorm,
@@ -600,7 +667,8 @@ public final class SelectionCompositor: @unchecked Sendable {
 			target: nil,
 			mask: mask,
 			maskDepth: maskDepth,
-			sceneDepth: sceneDepth
+			sceneDepth: sceneDepth,
+			objectIDs: objectIDs
 		)
 
 		let scratchPool = scratch ?? defaultScratch(for: commandBuffer.commandQueue)
@@ -612,6 +680,7 @@ public final class SelectionCompositor: @unchecked Sendable {
 			maskDepth: validated.maskDepth,
 			sceneDepth: validated.sceneDepth,
 			useDepth: validated.useDepth,
+			hasObjectIDs: validated.hasObjectIDs,
 			depthKinds: validated.depthKinds,
 			styles: styles,
 			depth: depth,
@@ -641,6 +710,7 @@ public final class SelectionCompositor: @unchecked Sendable {
 			targetWidth: targetSize.width,
 			targetHeight: targetSize.height,
 			mask: mask,
+			objectIDs: validated.objectIDs,
 			maskDepth: validated.maskDepth,
 			sceneDepth: validated.sceneDepth,
 			depthKinds: validated.depthKinds,
@@ -675,6 +745,7 @@ public final class SelectionCompositor: @unchecked Sendable {
 		encoder.setFragmentTexture(overlay.mask, index: 3)
 		encoder.setFragmentTexture(overlay.maskDepth, index: overlay.depthKinds.maskIsFloat ? 6 : 4)
 		encoder.setFragmentTexture(overlay.sceneDepth, index: overlay.depthKinds.sceneIsFloat ? 7 : 5)
+		encoder.setFragmentTexture(overlay.objectIDs, index: 8)
 		encoder.setFragmentBuffer(overlay.scratchFrame.parameters, offset: 0, index: 0)
 		encoder.setFragmentBuffer(overlay.scratchFrame.parameters, offset: overlay.compositeParamsOffset, index: 1)
 		encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -689,6 +760,7 @@ public final class SelectionCompositor: @unchecked Sendable {
 		mask: any MTLTexture,
 		maskDepth: (any MTLTexture)? = nil,
 		sceneDepth: (any MTLTexture)? = nil,
+		objectIDs: (any MTLTexture)? = nil,
 		styles: [Style],
 		depth: DepthComparison = .standard,
 		colorAttachmentFormat: MTLPixelFormat,
@@ -702,7 +774,8 @@ public final class SelectionCompositor: @unchecked Sendable {
 			target: nil,
 			mask: mask,
 			maskDepth: maskDepth,
-			sceneDepth: sceneDepth
+			sceneDepth: sceneDepth,
+			objectIDs: objectIDs
 		)
 
 		let scratchPool = scratch ?? sharedFallbackScratch
@@ -714,6 +787,7 @@ public final class SelectionCompositor: @unchecked Sendable {
 			maskDepth: validated.maskDepth,
 			sceneDepth: validated.sceneDepth,
 			useDepth: validated.useDepth,
+			hasObjectIDs: validated.hasObjectIDs,
 			depthKinds: validated.depthKinds,
 			styles: styles,
 			depth: depth,
@@ -736,6 +810,7 @@ public final class SelectionCompositor: @unchecked Sendable {
 		encoder.setFragmentTexture(mask, index: 3)
 		encoder.setFragmentTexture(validated.maskDepth, index: validated.depthKinds.maskIsFloat ? 6 : 4)
 		encoder.setFragmentTexture(validated.sceneDepth, index: validated.depthKinds.sceneIsFloat ? 7 : 5)
+		encoder.setFragmentTexture(validated.objectIDs, index: 8)
 		encoder.setFragmentBuffer(plan.frame.parameters, offset: 0, index: 0)
 		encoder.setFragmentBuffer(plan.frame.parameters, offset: plan.compositeParamsOffset, index: 1)
 		encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -753,7 +828,9 @@ public final class SelectionCompositor: @unchecked Sendable {
 	struct ValidatedInputs {
 		let maskDepth: any MTLTexture
 		let sceneDepth: any MTLTexture
+		let objectIDs: any MTLTexture
 		let useDepth: Bool
+		let hasObjectIDs: Bool
 		let depthKinds: DepthKinds
 	}
 
@@ -776,7 +853,8 @@ public final class SelectionCompositor: @unchecked Sendable {
 		target: (any MTLTexture)?,
 		mask: any MTLTexture,
 		maskDepth: (any MTLTexture)?,
-		sceneDepth: (any MTLTexture)?
+		sceneDepth: (any MTLTexture)?,
+		objectIDs: (any MTLTexture)? = nil
 	) throws -> ValidatedInputs {
 		guard targetWidth > 0, targetHeight > 0 else {
 			throw CompositorError.sizeMismatch(texture: "target")
@@ -806,6 +884,14 @@ public final class SelectionCompositor: @unchecked Sendable {
 		if let sceneDepth, sceneDepth.width <= 0 || sceneDepth.height <= 0 {
 			throw CompositorError.sizeMismatch(texture: "sceneDepth")
 		}
+		if let objectIDs {
+			guard objectIDs.pixelFormat == .r8Uint || objectIDs.pixelFormat == .r16Uint || objectIDs.pixelFormat == .r32Uint else {
+				throw CompositorError.unsupportedPixelFormat(texture: "objectIDs", format: objectIDs.pixelFormat)
+			}
+			guard objectIDs.width == mask.width && objectIDs.height == mask.height else {
+				throw CompositorError.sizeMismatch(texture: "objectIDs")
+			}
+		}
 
 		let useDepth = maskDepth != nil && sceneDepth != nil
 		let maskDepthTexture = maskDepth ?? placeholderDepth
@@ -817,7 +903,9 @@ public final class SelectionCompositor: @unchecked Sendable {
 		return ValidatedInputs(
 			maskDepth: maskDepthTexture,
 			sceneDepth: sceneDepthTexture,
+			objectIDs: objectIDs ?? placeholderObjectIDs,
 			useDepth: useDepth,
+			hasObjectIDs: objectIDs != nil,
 			depthKinds: kinds
 		)
 	}
@@ -830,6 +918,7 @@ public final class SelectionCompositor: @unchecked Sendable {
 		maskDepth: any MTLTexture,
 		sceneDepth: any MTLTexture,
 		useDepth: Bool,
+		hasObjectIDs: Bool = false,
 		depthKinds: DepthKinds,
 		styles: [Style],
 		depth: DepthComparison,
@@ -945,7 +1034,8 @@ public final class SelectionCompositor: @unchecked Sendable {
 			reversedZ: depth.nearerIsLarger ? 1 : 0,
 			epsilon: depth.epsilon,
 			directRadiusX: Int32(rx),
-			directRadiusY: Int32(ry)
+			directRadiusY: Int32(ry),
+			hasObjectIDs: hasObjectIDs ? 1 : 0
 		)
 		withUnsafeBytes(of: &compositeParams) { bytes in
 			contents.advanced(by: compositeOffset).copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
@@ -1048,9 +1138,9 @@ public final class SelectionCompositor: @unchecked Sendable {
 		var width: Float
 		var kind: UInt32
 		var antialiased: UInt32
-		var _pad0: UInt32 = 0
-		var _pad1: UInt32 = 0
-		var _pad2: UInt32 = 0
+		var dashLength: Float = 0
+		var occludedDashLength: Float = 0
+		var dashPhase: Float = 0
 	}
 
 	/// Matches `DilateParams` in OutlineShaders.metal (48 bytes).
@@ -1066,7 +1156,7 @@ public final class SelectionCompositor: @unchecked Sendable {
 		var epsilon: Float
 	}
 
-	/// Matches `CompositeParams` in OutlineShaders.metal (48 bytes).
+	/// Matches `CompositeParams` in OutlineShaders.metal (64 bytes).
 	struct CompositeParams {
 		var targetSize: SIMD2<UInt32>
 		var maskSize: SIMD2<UInt32>
@@ -1078,6 +1168,10 @@ public final class SelectionCompositor: @unchecked Sendable {
 		var epsilon: Float
 		var directRadiusX: Int32
 		var directRadiusY: Int32
+		var hasObjectIDs: UInt32 = 0
+		var _pad0: UInt32 = 0
+		var _pad1: UInt32 = 0
+		var _pad2: UInt32 = 0
 	}
 
 	static let emptyStyle = GPUStyle(
@@ -1097,6 +1191,9 @@ public final class SelectionCompositor: @unchecked Sendable {
 			+ styles.map { style in
 				let linearColor = linear(fromSRGB: style.color)
 				let linearFill = style.fillColor.map { linear(fromSRGB: $0) } ?? linearColor
+				let dash = style.dashLength.isFinite ? max(style.dashLength, 0) : 0
+				let occDash = style.occludedDashLength.isFinite ? max(style.occludedDashLength, 0) : 0
+				let phase = style.dashPhase.isFinite ? style.dashPhase : 0
 				return GPUStyle(
 					color: linearColor,
 					fillColor: linearFill,
@@ -1104,7 +1201,10 @@ public final class SelectionCompositor: @unchecked Sendable {
 					strength: min(max(style.strength, 0), 1),
 					width: clampWidth(style.width),
 					kind: style.kind.rawValue,
-					antialiased: style.antialiased ? 1 : 0
+					antialiased: style.antialiased ? 1 : 0,
+					dashLength: dash,
+					occludedDashLength: occDash,
+					dashPhase: phase
 				)
 			}
 	}
@@ -1135,11 +1235,13 @@ public final class SelectionCompositor: @unchecked Sendable {
 		return depth(at: -1) > depth(at: -10)
 	}
 
-	/// A `CGColor` as sRGB-encoded RGBA components, for `Style.color`.
+	/// A `CGColor` as extended sRGB-encoded RGBA components, for `Style.color`.
+	/// Preserves wide-gamut (Display P3) and EDR (> 1.0) values via
+	/// `CGColorSpace.extendedSRGB`, falling back to `.sRGB` if unavailable.
 	/// `nil` if it can't be converted.
 	public static func srgbComponents(of color: CGColor) -> SIMD4<Float>? {
 		guard
-			let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+			let srgb = CGColorSpace(name: CGColorSpace.extendedSRGB) ?? CGColorSpace(name: CGColorSpace.sRGB),
 			let converted = color.converted(to: srgb, intent: .defaultIntent, options: nil),
 			let c = converted.components, c.count >= 4
 		else { return nil }
