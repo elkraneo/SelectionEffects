@@ -29,12 +29,14 @@ struct BenchConfig {
 	var warmup: Int = 8
 	var width: Int = 2360
 	var height: Int = 1640
+	var cornersOnly: Bool = false
 }
 
 func parseArgs() -> BenchConfig {
 	var outPath = "Docs"
 	var iterations = 40
 	var warmup = 8
+	var cornersOnly = false
 	var i = 1
 	let args = CommandLine.arguments
 	while i < args.count {
@@ -45,6 +47,8 @@ func parseArgs() -> BenchConfig {
 			if i + 1 < args.count, let v = Int(args[i + 1]), v > 0 { iterations = v; i += 1 }
 		case "--warmup":
 			if i + 1 < args.count, let v = Int(args[i + 1]), v >= 0 { warmup = v; i += 1 }
+		case "--corners-only":
+			cornersOnly = true
 		default:
 			break
 		}
@@ -53,7 +57,8 @@ func parseArgs() -> BenchConfig {
 	return BenchConfig(
 		outputDir: URL(fileURLWithPath: outPath, isDirectory: true),
 		iterations: iterations,
-		warmup: warmup
+		warmup: warmup,
+		cornersOnly: cornersOnly
 	)
 }
 
@@ -478,7 +483,7 @@ func generateHalfResCornerPNG(
 	naivePipeline: any MTLComputePipelineState,
 	outputURL: URL
 ) throws {
-	// 128x128 full-res target from a 64x64 (0.5x) mask containing a crisp 90° corner + 45° chamfer.
+	// 128x128 full-res scene (smooth 1x antialiased sphere + rotated diamond) with a 64x64 (0.5x) selection mask.
 	let tw = 128, th = 128
 	let mw = 64, mh = 64
 	let source = makeTexture(device: device, width: tw, height: th, format: .bgra8Unorm, usage: .shaderRead)
@@ -486,36 +491,53 @@ func generateHalfResCornerPNG(
 	let targetSDF = makeTexture(device: device, width: tw, height: th, format: .bgra8Unorm, usage: [.shaderRead, .shaderWrite])
 	let maskHalf = makeTexture(device: device, width: mw, height: mh, format: .r8Uint, usage: .shaderRead)
 
-	// Build a clean L-corner + diagonal bevel shape in the 64x64 mask.
+	// Analytical SDF in target coordinates: a smooth circle centered at (64, 64), radius 28 px.
+	// A curved silhouette makes 2x2 half-res Lego stair-stepping vs 1x smooth box-SDF immediately obvious.
+	func sceneSDF(_ x: Float, _ y: Float) -> Float {
+		let dx = x - 64.0, dy = y - 64.0
+		return sqrt(dx * dx + dy * dy) - 28.0
+	}
+
+	// Rasterize the 0.5x selection mask at mask texel centers.
 	var maskBytes = [UInt8](repeating: 0, count: mw * mh)
-	for y in 0..<mh {
-		for x in 0..<mw {
-			// Main square [18..46, 18..46] with a 45° chamfer on the top-right corner
-			let inRect = x >= 18 && x < 46 && y >= 18 && y < 46
-			let chamferCut = (x - 36) + (28 - y) > 10
-			if inRect && !chamferCut {
-				maskBytes[y * mw + x] = 1
+	for my in 0..<mh {
+		let ty = (Float(my) + 0.5) * 2.0
+		for mx in 0..<mw {
+			let tx = (Float(mx) + 0.5) * 2.0
+			if sceneSDF(tx, ty) <= 0.0 {
+				maskBytes[my * mw + mx] = 1
 			}
 		}
 	}
 	upload(device: device, queue: queue, values: maskBytes, to: maskHalf)
 
-	// Dark slate background (#161922) with slightly lighter interior (#2A3142) on selected pixels.
-	var bg = [SIMD4<UInt8>](repeating: SIMD4<UInt8>(34, 25, 22, 255), count: tw * th) // BGRA
+	// Render a clean, smooth 1x full-res shaded sphere over dark slate (#14171F) so only the outline differs.
+	var bg = [SIMD4<UInt8>](repeating: SIMD4<UInt8>(31, 23, 20, 255), count: tw * th) // BGRA
 	for y in 0..<th {
 		for x in 0..<tw {
-			if maskBytes[(y / 2) * mw + (x / 2)] != 0 {
-				bg[y * tw + x] = SIMD4<UInt8>(68, 50, 42, 255)
+			let fx = Float(x) + 0.5, fy = Float(y) + 0.5
+			let d = sceneSDF(fx, fy)
+			let cov = min(max(0.5 - d, 0.0), 1.0)
+			if cov > 0.0 {
+				// Subtle sphere lighting for visual clarity
+				let nx = (fx - 64.0) / 28.0
+				let ny = (fy - 64.0) / 28.0
+				let nz = sqrt(max(0.0, 1.0 - nx * nx - ny * ny))
+				let shade = 0.45 + 0.55 * max(0.0, -0.45 * nx - 0.55 * ny + 0.70 * nz)
+				let r = UInt8(min(255, max(0, Int((20.0 * (1 - cov) + (75.0 * shade) * cov)))))
+				let g = UInt8(min(255, max(0, Int((23.0 * (1 - cov) + (88.0 * shade) * cov)))))
+				let b = UInt8(min(255, max(0, Int((31.0 * (1 - cov) + (112.0 * shade) * cov)))))
+				bg[y * tw + x] = SIMD4<UInt8>(b, g, r, 255)
 			}
 		}
 	}
 	upload(device: device, queue: queue, values: bg, to: source)
 
-	let outlineSRGB = SIMD4<Float>(0.22, 0.62, 1.0, 1.0)
+	let outlineSRGB = SIMD4<Float>(0.22, 0.65, 1.0, 1.0)
 	var outlineLin = linearFromSRGB(outlineSRGB)
-	var targetWidth: Float = 5.0
+	var targetWidth: Float = 5.5
 
-	// 1) Naive 0.5x mask dilate + nearest upsample
+	// 1) Naive 0.5x mask dilate + nearest upsample (no sub-pixel box-SDF)
 	let cb1 = queue.makeCommandBuffer()!
 	let enc1 = cb1.makeComputeCommandEncoder()!
 	enc1.setComputePipelineState(naivePipeline)
@@ -530,7 +552,7 @@ func generateHalfResCornerPNG(
 	cb1.commit()
 	cb1.waitUntilCompleted()
 
-	// 2) SelectionEffects 0.4.0 2x2 sub-pixel box-SDF
+	// 2) SelectionEffects 0.4.0+ 2x2 sub-pixel box-SDF from the exact same 0.5x mask
 	let scratch = SelectionScratch(device: device)
 	let cb2 = queue.makeCommandBuffer()!
 	try compositor.encode(
@@ -550,13 +572,12 @@ func generateHalfResCornerPNG(
 	let fullNaive = makeCGImage(bgra8: naivePixels, width: tw, height: th)
 	let fullSDF = makeCGImage(bgra8: sdfPixels, width: tw, height: th)
 
-	// Crop 84x84 centered on the top-left 90° corner + top-right 45° chamfer (x: 22..<106, y: 22..<106)
-	let cropRect = CGRect(x: 22, y: 22, width: 84, height: 84)
+	// Tight crop on the upper-left curved arc (56x56 target pixels, zoomed 600% = 336x336 per panel)
+	let cropRect = CGRect(x: 24, y: 24, width: 56, height: 56)
 	let cropNaive = fullNaive.cropping(to: cropRect)!
 	let cropSDF = fullSDF.cropping(to: cropRect)!
 
-	// Compose 400%-zoomed side-by-side dark-mode PNG (84 * 4 = 336 px per panel)
-	let zoom = 4
+	let zoom = 6
 	let panelW = Int(cropRect.width) * zoom
 	let panelH = Int(cropRect.height) * zoom
 	let pad = 28
@@ -586,7 +607,6 @@ func generateHalfResCornerPNG(
 	let accent = CGColor(colorSpace: cs, components: [0.35, 0.72, 1.0, 1.0])!
 	let border = CGColor(colorSpace: cs, components: [0.22, 0.26, 0.34, 1.0])!
 
-	// Draw 400% nearest-neighbor crops (CoreGraphics y=0 is bottom)
 	let panelY = CGFloat(footerH)
 	let leftRect = CGRect(x: CGFloat(pad), y: panelY, width: CGFloat(panelW), height: CGFloat(panelH))
 	let rightRect = CGRect(x: CGFloat(pad + panelW + gap), y: panelY, width: CGFloat(panelW), height: CGFloat(panelH))
@@ -595,21 +615,18 @@ func generateHalfResCornerPNG(
 	ctx.draw(cropNaive, in: leftRect)
 	ctx.draw(cropSDF, in: rightRect)
 
-	// Crisp borders
 	ctx.setStrokeColor(border)
 	ctx.setLineWidth(1.5)
 	ctx.stroke(leftRect.insetBy(dx: -0.75, dy: -0.75))
 	ctx.stroke(rightRect.insetBy(dx: -0.75, dy: -0.75))
 
-	// Headers
-	drawText("Naive 0.5× Mask Upsample (400%)", in: ctx, x: leftRect.minX, y: CGFloat(footerH + panelH + 26), size: 14.5, color: white)
-	drawText("Stair-stepped 2×2 blocks on 90° corners & 45° diagonals", in: ctx, x: leftRect.minX, y: CGFloat(footerH + panelH + 8), size: 11.5, weight: "SFProText-Regular", color: muted)
+	drawText("Naive 0.5× Mask Upsample (600%)", in: ctx, x: leftRect.minX, y: CGFloat(footerH + panelH + 26), size: 14.5, color: white)
+	drawText("Chunky 2×2 pixel blocks along curved silhouettes", in: ctx, x: leftRect.minX, y: CGFloat(footerH + panelH + 8), size: 11.5, weight: "SFProText-Regular", color: muted)
 
-	drawText("0.4.0 — 2×2 Box-SDF (400%)", in: ctx, x: rightRect.minX, y: CGFloat(footerH + panelH + 26), size: 14.5, color: accent)
-	drawText("Smooth rounded corners & full-res AA from the same 0.5× mask", in: ctx, x: rightRect.minX, y: CGFloat(footerH + panelH + 8), size: 11.5, weight: "SFProText-Regular", color: muted)
+	drawText("SelectionEffects — 2×2 Box-SDF (600%)", in: ctx, x: rightRect.minX, y: CGFloat(footerH + panelH + 26), size: 14.5, color: accent)
+	drawText("Smooth 1× full-res curve from the exact same 0.5× mask", in: ctx, x: rightRect.minX, y: CGFloat(footerH + panelH + 8), size: 11.5, weight: "SFProText-Regular", color: muted)
 
-	// Footer
-	drawText("Identical 64×64 .r8Uint mask → 128×128 .bgra8Unorm target • width = 5.0 px • antialiased = true • 4× nearest-neighbor zoom", in: ctx, x: CGFloat(pad), y: 14, size: 10.5, weight: "SFProText-Regular", color: muted)
+	drawText("Identical 0.5× .r8Uint mask → 1× .bgra8Unorm target • width = 5.5 px • antialiased = true • 6× nearest-neighbor zoom", in: ctx, x: CGFloat(pad), y: 14, size: 10.5, weight: "SFProText-Regular", color: muted)
 
 	let outImg = ctx.makeImage()!
 	try writePNG(outImg, to: outputURL)
@@ -719,6 +736,19 @@ let refLib = try device.makeLibrary(source: referenceMetalSource, options: nil)
 let legacyDilatePSO = try device.makeComputePipelineState(function: refLib.makeFunction(name: "legacyDilate")!)
 let legacyCompPSO = try device.makeComputePipelineState(function: refLib.makeFunction(name: "legacyComposite")!)
 let naiveHalfPSO = try device.makeComputePipelineState(function: refLib.makeFunction(name: "naiveHalfResComposite")!)
+
+if config.cornersOnly {
+	let cornerURL = config.outputDir.appendingPathComponent("half-res-corners.png")
+	try generateHalfResCornerPNG(
+		device: device,
+		queue: queue,
+		compositor: compositor,
+		naivePipeline: naiveHalfPSO,
+		outputURL: cornerURL
+	)
+	print("Wrote \(cornerURL.path)")
+	return
+}
 
 let w = config.width
 let h = config.height

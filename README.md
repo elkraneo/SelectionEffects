@@ -170,7 +170,7 @@ Using `encodeOverlay(into:)` inside your existing render pass eliminates the sep
 
 Even with a `0.5×` mask, `SelectionCompositor` evaluates a `2×2` sub-pixel box-SDF at full target resolution so corners stay smooth and rounded instead of stair-stepping:
 
-![400% zoomed side-by-side comparison of naive 0.5x mask upsampling vs 0.4.0 2x2 sub-pixel box-SDF](Docs/half-res-corners.png)
+![600% zoomed side-by-side comparison of naive 0.5x mask upsampling vs 0.4.0+ 2x2 sub-pixel box-SDF on a curved silhouette](Docs/half-res-corners.png)
 
 Reproduce both charts and timings on your own GPU with the `SelectionEffectsBench` executable target (`Benchmarks/SelectionEffectsBench`).
 
